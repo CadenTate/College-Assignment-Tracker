@@ -162,6 +162,20 @@ final class PlannerCoreTests: XCTestCase {
         XCTAssertEqual(load.reduce(0) { $0 + $1.hours }, plans.flatMap(\.sessions).reduce(0) { $0 + $1.duration } / 3600)
     }
 
+    func testDailyLoadKeepsFinishedWork() {
+        let now = d("20261019T000000Z")
+        let a = Assignment(id: "h", title: "Homework", due: d("20261022T230000Z"), course: nil)
+        let b = Assignment(id: "q", title: "Quiz", due: d("20261022T230000Z"), course: nil)
+        let plans = Planner.plans([a, b], busy: [], bufferDays: 0, now: now, calendar: cal)
+        let open = Planner.dailyLoad(plans, days: 5, now: now, calendar: cal)
+        let finished = Planner.dailyLoad(plans, done: ["h"], days: 5, now: now, calendar: cal)
+        XCTAssertEqual(open.reduce(0) { $0 + $1.hours }, finished.reduce(0) { $0 + $1.hours })   // completing keeps the planned hours
+        XCTAssertEqual(open.reduce(0) { $0 + $1.doneHours }, 0)
+        let doneTotal = finished.reduce(0) { $0 + $1.doneHours }
+        XCTAssertEqual(doneTotal, plans.first { $0.id == "h" }!.sessions.reduce(0) { $0 + $1.duration } / 3600, accuracy: 0.0001)
+        XCTAssertTrue(finished.allSatisfy { $0.doneHours <= $0.hours })
+    }
+
     func testSessionsOnDay() {
         let now = d("20261019T000000Z")
         let a = Assignment(id: "h", title: "Homework", due: d("20261022T230000Z"), course: nil)

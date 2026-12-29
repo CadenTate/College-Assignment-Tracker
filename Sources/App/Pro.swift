@@ -8,6 +8,8 @@ final class Pro: ObservableObject {
     @Published private(set) var isPro = false
     @Published private(set) var price: String?
     @Published var message: String?
+    @Published private(set) var loadIssue: String?    // why the product didn't load, for testers
+    @Published private(set) var busy = false      // a purchase or restore is in progress; ignore further taps
     private var product: Product?
     private var updates: Task<Void, Never>?
 
@@ -44,9 +46,30 @@ final class Pro: ObservableObject {
         #endif
     }
 
-    func load() async {
-        product = try? await Product.products(for: [Self.productID]).first
+    /// Fetches the product from the App Store. Returns false if it didn't come back (no connection, or the
+    /// product isn't set up in App Store Connect yet). Safe to call again; a product that already loaded is kept.
+    @discardableResult
+    func load() async -> Bool {
+        if product != nil { return true }
+        do {
+            let found = try await Product.products(for: [Self.productID])
+            product = found.first
+            loadIssue = found.isEmpty ? "The App Store returned no product for \(Self.productID). Check that the ID matches App Store Connect exactly, the product is Ready to Submit, and the Paid Apps Agreement is active." : nil
+        } catch {
+            product = nil
+            loadIssue = "The App Store request failed: \(error.localizedDescription)"
+        }
         price = product?.displayPrice
+        return product != nil
+    }
+
+    /// The reason the product didn't load, shown only in TestFlight and debug builds (never to App Store customers).
+    var diagnostic: String? {
+        #if DEBUG
+        return loadIssue
+        #else
+        return Bundle.main.appStoreReceiptURL?.lastPathComponent == "sandboxReceipt" ? loadIssue : nil
+        #endif
     }
 
     private func revoked() { purchased = false }
@@ -61,7 +84,11 @@ final class Pro: ObservableObject {
     }
 
     func buy() async {
-        guard let product else { message = "The store isn't available right now. Try again in a moment."; return }
+        guard !busy else { return }
+        busy = true; defer { busy = false }
+        message = nil
+        // The first load can fail (offline at launch), so try again when the button is tapped.
+        guard await load(), let product else { message = "The store isn't available right now. Check your connection and try again."; return }
         do {
             switch try await product.purchase() {
             case .success(let result):
@@ -82,7 +109,11 @@ final class Pro: ObservableObject {
     }
 
     func restore() async {
+        guard !busy else { return }
+        busy = true; defer { busy = false }
+        message = nil
         do { try await AppStore.sync(); await refresh(); message = isPro ? nil : "No earlier purchase found for this Apple ID." }
+        catch StoreKitError.userCancelled { }      // closed the Apple ID sign-in sheet; nothing to report
         catch { message = error.localizedDescription }
     }
 }
@@ -148,14 +179,17 @@ struct PaywallView: View {
 
             VStack(spacing: 10) {
                 Button { Task { await pro.buy() } } label: {
-                    Text(pro.price.map { "Unlock for \($0), once" } ?? "Unlock Pro")
+                    Text(pro.price.map { "Unlock for \($0)" } ?? "Unlock Pro")
                         .font(.system(size: 16, weight: .semibold)).foregroundStyle(Theme.paper)
                         .frame(maxWidth: .infinity).padding(.vertical, 14).background(Theme.ink, in: Capsule())
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).disabled(pro.busy).opacity(pro.busy ? 0.6 : 1)
                 Button("Restore purchase") { Task { await pro.restore() } }
-                    .font(.system(size: 14)).foregroundStyle(Theme.slate)
+                    .font(.system(size: 14)).foregroundStyle(Theme.slate).disabled(pro.busy)
                 if let m = pro.message { Text(m).font(.system(size: 12)).foregroundStyle(Theme.warn) }
-                Text("One payment, no subscription. Everything else in the app stays free.")
+                if pro.price == nil, let d = pro.diagnostic {
+                    Text(d).font(.system(size: 11)).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
+                }
+                Text("It's a one-time purchase. The rest of the app stays free.")
                     .font(.system(size: 12)).foregroundStyle(Theme.muted).multilineTextAlignment(.center)
                 #if DEBUG
                 Button(pro.isPro ? "Debug: switch Pro off" : "Debug: simulate purchase") { pro.debugToggle() }
@@ -164,6 +198,7 @@ struct PaywallView: View {
             }
         }
         .presentationDetents([.large])
+        .task { await pro.load() }      // pick up the price if the launch-time request missed
         .onChange(of: pro.isPro) { _, on in if on { dismiss() } }
     }
 }

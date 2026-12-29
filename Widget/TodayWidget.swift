@@ -44,11 +44,11 @@ struct TodayView: View {
     var body: some View {
         Group {
             if entry.snapshot == nil {
-                message("Open Assignments to set up your plan.")
+                message("Open the app to set up your plan.")
             } else if entry.snapshot?.pro == false {
                 message("The widget is part of Pro. Open the app to unlock it.")
             } else if upcoming.isEmpty {
-                message("Nothing planned. A free stretch.")
+                message("Nothing planned.")
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     Text(Calendar.current.isDateInToday(upcoming[0].start) || upcoming[0].start < entry.date ? "Today" : "Next up")

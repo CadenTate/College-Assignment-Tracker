@@ -31,6 +31,7 @@ enum Theme {
     static let chip = Color(light: 0xEFE9E0, dark: 0x2A2622)
     static let warn = Color(light: 0xC2573A, dark: 0xE27B5E)
     static let slate = Color(light: 0x5E7A93, dark: 0x8FA9C0)
+    static let done = Color(light: 0x6B9A7B, dark: 0x86B596)
 
     private static let courseColors = [
         Color(light: 0x6F8F72, dark: 0x8FB092), slate,

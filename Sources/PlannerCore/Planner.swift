@@ -60,6 +60,7 @@ struct DayLoad: Identifiable {
     var day: Date
     var hours: Double
     var short: Bool        // a plan that doesn't fully fit has work (or its deadline) on this day
+    var doneHours: Double = 0   // the part of `hours` that belongs to finished assignments
     var id: Date { day }
 }
 
@@ -162,17 +163,18 @@ enum Planner {
     }
 
     /// Planned hours per day for `days` days starting today, for the week chart.
-    static func dailyLoad(_ plans: [Plan], days: Int = 7, now: Date = .now, calendar cal: Calendar = .current) -> [DayLoad] {
+    static func dailyLoad(_ plans: [Plan], done: Set<String> = [], days: Int = 7, now: Date = .now, calendar cal: Calendar = .current) -> [DayLoad] {
         let today = cal.startOfDay(for: now)
         return (0..<days).map { i in
             let day = cal.date(byAdding: .day, value: i, to: today)!
             let sessions = plans.flatMap { p in p.sessions.map { (p, $0) } }.filter { cal.isDate($0.1.start, inSameDayAs: day) }
             let hours = sessions.reduce(0) { $0 + $1.1.duration } / 3600
+            let doneHours = sessions.filter { done.contains($0.0.id) }.reduce(0) { $0 + $1.1.duration } / 3600
             let short = plans.contains { p in
-                p.shortfall > 0 && (p.sessions.isEmpty ? cal.isDate(p.assignment.due, inSameDayAs: day)
+                !done.contains(p.id) && p.shortfall > 0 && (p.sessions.isEmpty ? cal.isDate(p.assignment.due, inSameDayAs: day)
                                                        : p.sessions.contains { cal.isDate($0.start, inSameDayAs: day) })
             }
-            return DayLoad(day: day, hours: hours, short: short)
+            return DayLoad(day: day, hours: hours, short: short, doneHours: doneHours)
         }
     }
 

@@ -1,5 +1,6 @@
 import EventKit
 import SwiftUI
+import UserNotifications
 import Security
 import UniformTypeIdentifiers
 
@@ -15,6 +16,7 @@ struct ContentView: View {
     @AppStorage("syncStatus") private var syncStatus = ""
     @AppStorage("avoidCalendar") private var avoidCalendar = false
     @AppStorage("courses") private var coursesJSON = "{}"      // course -> CourseSetting (Pro)
+    @AppStorage("seenHelp") private var seenHelp = false         // the How it works sheet opens once, on first launch
     @AppStorage("outcomes") private var outcomesJSON = "[]"    // finished tasks' real hours (Pro)
     @EnvironmentObject private var pro: Pro
     @State private var finishing: Plan?
@@ -47,12 +49,27 @@ struct ContentView: View {
         nonmutating set { outcomesJSON = (try? String(data: JSONEncoder().encode(newValue), encoding: .utf8)) ?? "[]" }
     }
     var courseNames: [String] { Array(Set(ICS.parse(raw).assignments.compactMap(\.course))).sorted() }
-    var plans: [Plan] {
+    /// Every planned assignment including finished ones, so completing a task keeps its hours in the week.
+    var allPlans: [Plan] {
         let p = ICS.parse(raw), gone = dismissed
         // Pro features only apply while Pro is active, so a refund or restore on another device behaves.
-        return Planner.plans(p.assignments.filter { gone[$0.id] == nil }, busy: p.busy + (pro.isPro ? calendarBusy : []), bufferDays: bufferDays,
+        return Planner.plans(p.assignments.filter { gone[$0.id] == nil || gone[$0.id] == "done" }, busy: p.busy + (pro.isPro ? calendarBusy : []), bufferDays: bufferDays,
                              settings: settings, overrides: overrides,
                              courses: pro.isPro ? courses : [:], learned: pro.isPro ? Planner.learnedScales(outcomes) : [:])
+    }
+    var doneIDs: Set<String> { Set(dismissed.filter { $0.value == "done" }.keys) }
+    /// What is still to do: the list, reminders, widget and calendar blocks use this.
+    var plans: [Plan] { let d = doneIDs; return allPlans.filter { !d.contains($0.id) } }
+
+    /// Developer reset: back to a first launch. Clears settings, the imported calendar, saved feed links, widget data and pending reminders.
+    func resetAllData() {
+        if let id = Bundle.main.bundleIdentifier { UserDefaults.standard.removePersistentDomain(forName: id) }
+        UserDefaults(suiteName: WidgetBridge.group)?.removePersistentDomain(forName: WidgetBridge.group)
+        Feed.setLinks([])
+        UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
+        raw = ""; bufferDays = 1; dayStart = 9; dayEnd = 22; maxPerDay = 4
+        overridesJSON = "{}"; dismissedJSON = "{}"; autoSync = false; syncStatus = ""; avoidCalendar = false
+        coursesJSON = "{}"; outcomesJSON = "[]"; feedStatus = ""; selectedDay = nil; seenHelp = false
     }
 
     /// Free: done right away. Pro: ask how long it took, so estimates can learn.
@@ -70,10 +87,10 @@ struct ContentView: View {
         guard avoidCalendar, pro.isPro else { calendarBusy = []; calendarStatus = ""; return }
         if let b = await CalendarSync.busy() {
             calendarBusy = b
-            calendarStatus = "Avoiding \(b.count) event\(b.count == 1 ? "" : "s") from your other calendars in the next 60 days."
+            calendarStatus = "Working around \(b.count) event\(b.count == 1 ? "" : "s") from your other calendars over the next 60 days."
         } else {
             calendarBusy = []; avoidCalendar = false
-            calendarStatus = "Calendar access is off. Allow it in Settings > Privacy > Calendars."
+            calendarStatus = "Calendar access is off. You can turn it on in Settings > Privacy & Security > Calendars."
         }
     }
 
@@ -114,12 +131,13 @@ struct ContentView: View {
                 }
             }
             .sheet(isPresented: $showSettings) {
-                SettingsView(dayStart: $dayStart, dayEnd: $dayEnd, maxPerDay: $maxPerDay, autoSync: $autoSync, avoidCalendar: $avoidCalendar, calendarStatus: calendarStatus, syncStatus: $syncStatus, feedStatus: $feedStatus, onFeedChange: refreshFeed, onImport: { later { picking = true } }, onSample: { raw = SampleData.ics(); showSettings = false }, onHelp: { later { showHelp = true } },
+                SettingsView(dayStart: $dayStart, dayEnd: $dayEnd, maxPerDay: $maxPerDay, autoSync: $autoSync, avoidCalendar: $avoidCalendar, calendarStatus: calendarStatus, syncStatus: $syncStatus, feedStatus: $feedStatus, onFeedChange: refreshFeed, onImport: { later { picking = true } }, onSample: { raw = SampleData.ics(); showSettings = false }, onResetAll: { resetAllData(); showSettings = false }, onHelp: { later { showHelp = true } },
                              courses: Binding(get: { courses }, set: { courses = $0 }), courseNames: courseNames,
-                             outcomeCount: outcomes.count, onResetLearning: { outcomes = [] }, plans: plans)
+                             outcomeCount: outcomes.count, onResetLearning: { outcomes = [] }, plans: plans, bufferDays: $bufferDays)
                     .environmentObject(pro)
             }
             .sheet(isPresented: $showHelp) { HelpView() }
+            .onAppear { if !seenHelp { seenHelp = true; showHelp = true } }
             .sheet(item: $finishing) { p in
                 FinishView(plan: p) { actual in
                     if let actual {
@@ -178,12 +196,8 @@ struct ContentView: View {
                         Text(Date.now.formatted(.dateTime.weekday(.wide).month().day())).font(.footnote).foregroundStyle(Theme.muted)
                         Text("Your week").display(34).foregroundStyle(Theme.ink)
                     }
-                    HStack(spacing: 8) {
-                        bufferChip
-                        Button { showSettings = true } label: { Chip(text: "\(hourLabel(dayStart)) – \(hourLabel(dayEnd))") }.buttonStyle(.plain)
-                    }
-                    if !all.isEmpty { WeekChart(load: Planner.dailyLoad(all), selected: $selectedDay) }
-                    if all.isEmpty { emptyState } else { DayInfo(day: selectedDay ?? (wide ? Calendar.current.startOfDay(for: .now) : nil), plans: all, canClear: selectedDay != nil, onClear: { selectedDay = nil }) }
+                    if !allPlans.isEmpty { WeekChart(load: Planner.dailyLoad(allPlans, done: doneIDs), selected: $selectedDay) }
+                    if allPlans.isEmpty { emptyState } else { DayInfo(day: selectedDay ?? (wide ? Calendar.current.startOfDay(for: .now) : nil), plans: allPlans, done: doneIDs, canClear: selectedDay != nil, onClear: { selectedDay = nil }) }
                 }
     }
 
@@ -232,63 +246,52 @@ struct ContentView: View {
 
     private let rowInsets = EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20)
 
-    private var bufferChip: some View {
-        HStack(spacing: 10) {
-            Button { bufferDays = max(0, bufferDays - 1) } label: { Image(systemName: "minus") }
-            Text(bufferDays == 0 ? "No safety margin" : "Safety margin \(Int(bufferDays)) day\(bufferDays == 1 ? "" : "s")").monospacedDigit()
-            Button { bufferDays = min(14, bufferDays + 1) } label: { Image(systemName: "plus") }
-        }
-        .font(.system(size: 12)).foregroundStyle(Theme.ink).buttonStyle(.plain)
-        .padding(.horizontal, 12).padding(.vertical, 6).background(Theme.chip, in: Capsule())
-    }
-
     private var emptyState: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Start your first plan").font(.system(size: 17, weight: .semibold)).foregroundStyle(Theme.ink)
-            Text("Import a .ics file, or paste your Canvas feed link in Settings.").font(.subheadline).foregroundStyle(Theme.muted)
+            Text("Import a .ics file or paste your Canvas link in Settings.").font(.subheadline).foregroundStyle(Theme.muted)
             HStack {
                 Button("Import file") { picking = true }
+                #if DEBUG
                 Button("Try sample data") { raw = SampleData.ics() }
+                #endif
             }
             .buttonStyle(.bordered).padding(.top, 4)
         }
         .padding(.top, 10)
     }
 
-    private func hourLabel(_ h: Double) -> String {
-        Calendar.current.date(bySettingHour: Int(h) % 24, minute: 0, second: 0, of: .now)!.formatted(.dateTime.hour())
-    }
 }
 
 struct HelpView: View {
     private struct Entry: Identifiable { let id = UUID(); let icon: String; let title: String; let text: String }
     private let how = [
-        Entry(icon: "doc.text", title: "It reads your due dates", text: "Import a .ics file or paste your Canvas feed link in Settings. Assignments become tasks; classes and meetings count as busy time."),
-        Entry(icon: "book", title: "It tells study from assignments", text: "Quizzes and exams are marked Study: the hours are time to prepare. Everything else is an Assignment: the hours are time to do the work. When both want the same free time, study goes first. If it guesses wrong, tap the task and change its type."),
-        Entry(icon: "clock", title: "It estimates the work", text: "Hours come from a guess based on the title (an exam is about 10 h, a quiz about 2 h). Tap any assignment to change its hours."),
-        Entry(icon: "calendar", title: "It finds free time", text: "Study sessions are placed backward from each due date, inside your work window, never on top of classes or events in your calendar, and never more than your daily maximum."),
-        Entry(icon: "shield", title: "It keeps a safety margin", text: "Work is planned to finish a few days before the due date, so a long estimate, a sick day or a failed upload doesn't make you late. If there isn't room, sessions spill into the margin and the row says so."),
+        Entry(icon: "doc.text", title: "Your due dates", text: "Import a .ics file or paste your Canvas link in Settings. Assignments turn into tasks. Classes and meetings count as busy time."),
+        Entry(icon: "book", title: "Study or assignment", text: "Quizzes and exams count as study, so the hours are prep time. Everything else is an assignment, and the hours are the work itself. If both want the same free time, study goes first. If it guesses wrong, tap the task and change its type."),
+        Entry(icon: "clock", title: "Hour estimates", text: "Hours are a guess from the title. An exam is about 10, a quiz about 2. Tap any assignment to change them."),
+        Entry(icon: "calendar", title: "Finding time", text: "Sessions are placed backward from each due date. They stay inside your work window, stay off your classes and calendar events, and never go over your daily max."),
+        Entry(icon: "shield", title: "Safety margin", text: "Work is planned to finish a few days early, so a long estimate, a sick day or a failed upload doesn't put you behind. If there isn't room, sessions spill into the margin and the row tells you."),
     ]
     private let use = [
-        Entry(icon: "chart.bar", title: "Tap a day in the chart", text: "See only what you need to do that day: its sessions, total hours and anything due. Tap again or choose Show all to clear."),
-        Entry(icon: "pencil", title: "Tap an assignment", text: "Change its hours or safety margin for that assignment only."),
-        Entry(icon: "hand.draw", title: "Swipe an assignment left", text: "Mark it done or hide it. Both stay listed at the bottom and can be restored."),
-        Entry(icon: "bell", title: "Get reminded", text: "You're notified when each session starts, plus a morning summary. Turn on calendar sync in Settings to see sessions in the Calendar app."),
+        Entry(icon: "chart.bar", title: "Tap a day to see your daily tasks", text: "See just that day: its sessions and total hours. Tap it again or hit Show all to clear it."),
+        Entry(icon: "pencil", title: "Tap an assignment", text: "Change its hours or safety margin, just for that one."),
+        Entry(icon: "hand.draw", title: "Swipe an assignment left", text: "Mark it done or hide it. Both stay listed at the bottom, and you can restore them."),
+        Entry(icon: "bell", title: "Reminders", text: "You get a notification when each session starts, plus a morning summary. Turn on calendar sync in Settings to see sessions in the Calendar app."),
     ]
 
     var body: some View {
         SheetScaffold(title: "How it works") {
-            group("The idea", how)
+            group("The basics", how)
             group("Using it", use)
             VStack(alignment: .leading, spacing: 8) {
                 Text("Reading the colors").font(.footnote).foregroundStyle(Theme.muted)
                 VStack(alignment: .leading, spacing: 10) {
                     legend(Theme.slate, "Each course gets its own color. The bar shows how much of the work fits.")
-                    legend(Theme.warn, "Red means the work can't all fit before the deadline. The row says how many hours are short.")
+                    legend(Theme.warn, "Red means the work can't all fit before the deadline. The row shows how many hours are short, or ASAP if there's no time left at all.")
                 }
                 .padding(16).frame(maxWidth: .infinity, alignment: .leading).background(Theme.chip, in: RoundedRectangle(cornerRadius: 16))
             }
-            Text("Estimates are guesses. If a plan looks too tight or too loose, adjust the hours or your safety margin. This app isn't affiliated with or endorsed by Instructure or Canvas.")
+            Text("Estimates are just guesses. If a plan looks too tight or too loose, change the hours or the safety margin. This app isn't affiliated with or endorsed by Instructure or Canvas.")
                 .font(.system(size: 12)).foregroundStyle(Theme.muted)
         }
         .presentationDetents([.large])
@@ -326,19 +329,28 @@ struct HelpView: View {
 struct SheetScaffold<Content: View>: View {
     let title: String
     var subtitle: String?
+    var onInfo: (() -> Void)? = nil
+    var showsDone = true
     @ViewBuilder var content: Content
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
-                HStack(alignment: .top) {
+                HStack(alignment: onInfo != nil ? .center : .top) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(title).display(28).foregroundStyle(Theme.ink)
                         if let subtitle { Text(subtitle).font(.system(size: 12)).foregroundStyle(Theme.muted) }
                     }
                     Spacer()
-                    Button("Done") { dismiss() }.font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.slate)
+                    if let onInfo {
+                        Button(action: onInfo) { Image(systemName: "info.circle").font(.system(size: 20)).foregroundStyle(Theme.slate) }
+                            .buttonStyle(.plain).accessibilityLabel("How it works")
+                            .padding(.trailing, showsDone ? 10 : 0)
+                    }
+                    if showsDone {
+                        Button("Done") { dismiss() }.font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.slate)
+                    }
                 }
                 content
             }
@@ -368,6 +380,13 @@ struct SheetSection<Content: View>: View {
 
 struct RowDivider: View {
     var body: some View { Theme.hairline.frame(height: 0.5).padding(.leading, 16) }
+}
+
+/// "9 AM" or "9:30 AM" (or 24-hour), using the phone's clock setting, for hours since midnight.
+func timeLabel(_ h: Double) -> String {
+    let m = Int((h * 60).rounded())
+    let d = Calendar.current.date(bySettingHour: (m / 60) % 24, minute: m % 60, second: 0, of: .now)!
+    return m % 60 == 0 ? d.formatted(.dateTime.hour()) : d.formatted(.dateTime.hour().minute())
 }
 
 struct StepRow: View {
@@ -430,21 +449,61 @@ struct SettingsView: View {
     let onFeedChange: () async -> Void
     let onImport: () -> Void
     let onSample: () -> Void
+    let onResetAll: () -> Void
     let onHelp: () -> Void
     @Binding var courses: [String: CourseSetting]
     let courseNames: [String]
     let outcomeCount: Int
     let onResetLearning: () -> Void
     let plans: [Plan]
+    @Binding var bufferDays: Double   // the default safety margin; a course can override it
     @EnvironmentObject private var pro: Pro
     @State private var links = Feed.links()
     @State private var newLink = ""
+    @State private var startLink = ""
+    @State private var confirmReset = false
     @State private var paywallReason: String?
 
     /// A Pro toggle: turning it on without Pro opens the paywall instead.
     private func gated(_ b: Binding<Bool>, _ reason: String) -> Binding<Bool> {
         Binding(get: { b.wrappedValue && pro.isPro },
                 set: { on in if on && !pro.isPro { paywallReason = reason } else { b.wrappedValue = on } })
+    }
+
+    /// A time-of-day picker (hours and minutes, in the phone's 12 or 24 hour format) backed by hours since midnight.
+    private func timeBinding(_ h: Binding<Double>, isEnd: Bool) -> Binding<Date> {
+        Binding(
+            get: {
+                let m = Int((h.wrappedValue * 60).rounded())
+                return Calendar.current.date(bySettingHour: (m / 60) % 24, minute: m % 60, second: 0, of: .now)!
+            },
+            set: { d in
+                let c = Calendar.current.dateComponents([.hour, .minute], from: d)
+                var v = Double(c.hour ?? 0) + Double(c.minute ?? 0) / 60
+                if isEnd && v == 0 { v = 24 }                        // midnight as an end time means the end of the day
+                h.wrappedValue = isEnd ? max(dayStart + 1, v) : min(dayEnd - 1, v)   // keep at least an hour of window
+            })
+    }
+
+    private func timeRow(_ label: String, _ h: Binding<Double>, isEnd: Bool) -> some View {
+        HStack {
+            Text(label).font(.system(size: 16)).foregroundStyle(Theme.ink)
+            Spacer()
+            DatePicker(label, selection: timeBinding(h, isEnd: isEnd), displayedComponents: .hourAndMinute).labelsHidden()
+        }
+        .padding(.horizontal, 16).padding(.vertical, 10)
+    }
+
+    /// Saves a pasted feed link and downloads it. Returns false if it was empty, needs Pro, or couldn't be saved.
+    private func addLink(_ raw: String) -> Bool {
+        let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty else { return false }
+        if links.count >= Feed.freeLimit && !pro.isPro { paywallReason = "Combine several schools or accounts."; return false }
+        links.append(t)
+        let status = Feed.setLinks(links)
+        if status == errSecSuccess { Task { await onFeedChange() }; return true }
+        links.removeLast(); feedStatus = "Couldn't save the link to the Keychain (error \(status))."
+        return false
     }
 
     private func toggleRow(_ title: String, _ b: Binding<Bool>) -> some View {
@@ -455,30 +514,52 @@ struct SettingsView: View {
     }
 
     var body: some View {
-        SheetScaffold(title: "Settings") {
-            SheetSection(title: "Get started") {
-                ActionRow(title: "Import a .ics file", action: onImport)
+        SheetScaffold(title: "Settings", onInfo: onHelp, showsDone: false) {
+            if links.isEmpty {
+            SheetSection(title: "Get started", footer: feedStatus.isEmpty ? nil : feedStatus) {
+                HStack(spacing: 8) {
+                    TextField("Paste Canvas calendar feed link", text: $startLink)
+                        .autocorrectionDisabled()
+                        #if os(iOS)
+                        .textContentType(.URL).keyboardType(.URL).textInputAutocapitalization(.never)
+                        #endif
+                        .font(.system(size: 16))
+                        .submitLabel(.go)
+                        .onSubmit { if addLink(startLink) { startLink = "" } }
+                    let empty = startLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    Button { if addLink(startLink) { startLink = "" } } label: {
+                        Image(systemName: "arrow.right.circle.fill").font(.system(size: 24))
+                            .foregroundStyle(empty ? Theme.muted : Theme.slate)
+                    }
+                    .buttonStyle(.plain).disabled(empty).accessibilityLabel("Save link")
+                }
+                .padding(16)
                 RowDivider()
+                ActionRow(title: "Import a .ics file", action: onImport)
+            }
+            }
+            #if DEBUG
+            SheetSection(title: "Debug") {
                 ActionRow(title: "Try sample data", action: onSample)
                 RowDivider()
-                ActionRow(title: "How it works", action: onHelp)
-                #if DEBUG
+                ActionRow(title: "Reset all data (new user)", color: Theme.warn) { confirmReset = true }
                 if pro.isPro {
                     RowDivider()
                     ActionRow(title: "Debug: switch Pro off", color: Theme.warn) { pro.debugToggle() }
                 }
-                #endif
             }
-            SheetSection(title: "Work window", footer: "Study sessions are only placed inside these hours.") {
-                StepRow(label: "Start", value: hour(dayStart),
-                        minus: { dayStart = max(0, dayStart - 1) }, plus: { dayStart = min(dayEnd - 1, dayStart + 1) })
+            #endif
+            SheetSection(title: "Work window", footer: "Sessions only get scheduled between these times.") {
+                timeRow("Start", $dayStart, isEnd: false)
                 RowDivider()
-                StepRow(label: "End", value: hour(dayEnd),
-                        minus: { dayEnd = max(dayStart + 1, dayEnd - 1) }, plus: { dayEnd = min(24, dayEnd + 1) })
+                timeRow("End", $dayEnd, isEnd: true)
             }
-            SheetSection(title: "Pacing") {
+            SheetSection(title: "Pacing", footer: "Work is planned to finish this many days before it's due, so a long estimate or a sick day doesn't put you behind.") {
                 StepRow(label: "Max per day", value: "\(Int(maxPerDay)) h",
                         minus: { maxPerDay = max(1, maxPerDay - 1) }, plus: { maxPerDay = min(12, maxPerDay + 1) })
+                RowDivider()
+                StepRow(label: "Safety margin", value: bufferDays == 0 ? "None" : "\(Int(bufferDays)) day\(bufferDays == 1 ? "" : "s")",
+                        minus: { bufferDays = max(0, bufferDays - 1) }, plus: { bufferDays = min(14, bufferDays + 1) })
             }
             SheetSection(title: "Calendar", footer: calendarFooter) {
                 toggleRow("Avoid my calendar events", gated($avoidCalendar, "Plan around work, clubs and appointments, not just classes."))
@@ -490,7 +571,7 @@ struct SettingsView: View {
                 }
             }
             if pro.isPro {
-                SheetSection(title: "Courses", footer: courseNames.isEmpty ? "Courses appear after you import a feed." : "Give a class more time, or a bigger safety margin. Per-assignment edits still win.") {
+                SheetSection(title: "Courses", footer: courseNames.isEmpty ? "Courses appear after you import a feed." : "Give a class more time or a bigger margin. Edits to a single assignment still win.") {
                     ForEach(Array(courseNames.enumerated()), id: \.element) { i, c in
                         if i > 0 { RowDivider() }
                         VStack(alignment: .leading, spacing: 0) {
@@ -499,18 +580,18 @@ struct SettingsView: View {
                                     minus: { courses[c, default: CourseSetting()].hoursScale = max(0.5, (courses[c]?.hoursScale ?? 1) - 0.25) },
                                     plus: { courses[c, default: CourseSetting()].hoursScale = min(3, (courses[c]?.hoursScale ?? 1) + 0.25) })
                             StepRow(label: "Safety margin", value: courses[c]?.bufferDays.map { "\(Int($0)) d" } ?? "Default",
-                                    minus: { courses[c, default: CourseSetting()].bufferDays = max(0, (courses[c]?.bufferDays ?? 1) - 1) },
-                                    plus: { courses[c, default: CourseSetting()].bufferDays = min(14, (courses[c]?.bufferDays ?? 1) + 1) })
+                                    minus: { courses[c, default: CourseSetting()].bufferDays = max(0, (courses[c]?.bufferDays ?? bufferDays) - 1) },
+                                    plus: { courses[c, default: CourseSetting()].bufferDays = min(14, (courses[c]?.bufferDays ?? bufferDays) + 1) })
                         }
                     }
                 }
-                SheetSection(title: "Learning", footer: outcomeCount < 2 ? "When you finish a task you'll be asked how long it took. After a few, estimates adjust to your pace."
-                             : "Estimates are adjusting to the \(outcomeCount) tasks you've finished.") {
+                SheetSection(title: "Learning", footer: outcomeCount < 2 ? "When you finish a task, it asks how long it took. After a few, estimates start matching your pace."
+                             : "Estimates are based on the \(outcomeCount) tasks you've finished.") {
                     ActionRow(title: "Reset what it learned", color: Theme.warn, action: onResetLearning)
                 }
             }
             SheetSection(title: "Calendar feeds",
-                         footer: feedStatus.isEmpty ? "Canvas > Calendar > Calendar Feed. Treat each link like a password: they're stored in the Keychain. Refreshes whenever the app opens. Not affiliated with or endorsed by Instructure or Canvas." : feedStatus) {
+                         footer: feedStatus.isEmpty ? "In Canvas, open Calendar and choose Calendar Feed. Treat each link like a password. They're kept in the Keychain. The feed refreshes every time you open the app. Not affiliated with or endorsed by Instructure or Canvas." : feedStatus) {
                 ForEach(Array(links.enumerated()), id: \.offset) { i, l in
                     HStack {
                         Image(systemName: "link").foregroundStyle(Theme.slate)
@@ -531,17 +612,16 @@ struct SettingsView: View {
                     .font(.system(size: 16)).padding(16)
                 RowDivider()
                 ActionRow(title: links.isEmpty ? "Save and refresh" : "Add feed") {
-                    let t = newLink.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !t.isEmpty else { return }
-                    if links.count >= Feed.freeLimit && !pro.isPro { paywallReason = "Combine several schools or accounts."; return }
-                    links.append(t)
-                    let status = Feed.setLinks(links)
-                    if status == errSecSuccess { newLink = ""; Task { await onFeedChange() } }
-                    else { links.removeLast(); feedStatus = "Couldn't save the link to the Keychain (error \(status))." }
+                    if addLink(newLink) { newLink = "" }
                 }
             }
         }
         .presentationDetents([.medium, .large])
+        .confirmationDialog("Reset all data?", isPresented: $confirmReset, titleVisibility: .visible) {
+            Button("Reset", role: .destructive, action: onResetAll)
+        } message: {
+            Text("This clears your imported calendar, saved links, settings and widget data, like a fresh install.")
+        }
         .sheet(isPresented: Binding(get: { paywallReason != nil }, set: { if !$0 { paywallReason = nil } })) {
             PaywallView(plans: plans, reason: paywallReason?.isEmpty == false ? paywallReason : nil).environmentObject(pro)
         }
@@ -550,13 +630,11 @@ struct SettingsView: View {
     private var calendarFooter: String {
         let notes = [calendarStatus, syncStatus].filter { !$0.isEmpty }
         return notes.isEmpty
-            ? "Plans route around events in your calendars. Study blocks go to their own calendar, replaced each time; your other calendars are untouched."
+            ? "Plans work around the events in your calendars. Study blocks go in their own calendar, which gets replaced on every sync. Your other calendars aren't touched."
             : notes.joined(separator: " ")
     }
 
-    private func hour(_ h: Double) -> String {
-        Calendar.current.date(bySettingHour: Int(h) % 24, minute: 0, second: 0, of: .now)!.formatted(.dateTime.hour())
-    }
+    private func hour(_ h: Double) -> String { timeLabel(h) }
 }
 
 /// Pro: asked when a task is marked done, so estimates can learn.
@@ -573,7 +651,7 @@ struct FinishView: View {
 
     var body: some View {
         SheetScaffold(title: "Nice work", subtitle: plan.assignment.title) {
-            SheetSection(title: "How long did it take?", footer: "Your answers help estimates match your real pace. You can skip.") {
+            SheetSection(title: "How long did it take?", footer: "This helps the estimates match how you actually work. You can skip it.") {
                 StepRow(label: plan.kind == .study ? "Time studying" : "Time working", value: "\(actual.formatted()) h",
                         minus: { actual = max(0.5, actual - 0.5) }, plus: { actual = min(60, actual + 0.5) })
                 RowDivider()
@@ -598,15 +676,15 @@ struct EditView: View {
     var body: some View {
         SheetScaffold(title: plan.assignment.title, subtitle: plan.assignment.course) {
             SheetSection(title: "Type", footer: kind == .study
-                         ? "Quiz or exam: the hours are time to study. Study is scheduled before assignments when they compete for the same time."
-                         : "Assignment: the hours are time to complete the work.") {
+                         ? "Quiz or exam: the hours are for studying. Study gets scheduled first when it competes with assignments for the same time."
+                         : "Assignment: the hours are the work itself.") {
                 Picker("Type", selection: Binding(get: { kind }, set: { overrides[plan.id, default: Override()].kind = $0 })) {
                     Text("Assignment").tag(TaskKind.complete)
                     Text("Study").tag(TaskKind.study)
                 }
                 .pickerStyle(.segmented).padding(10)
             }
-            SheetSection(title: "Plan", footer: "Safety margin is the time you leave between finishing and the due date, in case the work runs long or something goes wrong. Changes apply to this assignment only.") {
+            SheetSection(title: "Plan", footer: "Safety margin is the gap you leave between finishing and the due date, in case the work runs long or something goes wrong. Changes here only affect this assignment.") {
                 StepRow(label: kind == .study ? "Study time" : "Work needed", value: "\(hours.formatted()) h",
                         minus: { overrides[plan.id, default: Override()].hours = max(0.5, hours - 0.5) },
                         plus: { overrides[plan.id, default: Override()].hours = min(60, hours + 0.5) })
@@ -654,23 +732,29 @@ struct WeekChart: View {
     private func isSelected(_ d: Date) -> Bool { selected.map { Calendar.current.isDate($0, inSameDayAs: d) } ?? false }
     private var maxHours: Double { max(load.map(\.hours).max() ?? 1, 4) }
     private var total: Double { load.reduce(0) { $0 + $1.hours } }
+    private var doneTotal: Double { load.reduce(0) { $0 + $1.doneHours } }
+    private func num(_ h: Double) -> String { h.formatted(.number.precision(.fractionLength(0...1))) }
 
     var body: some View {
         VStack(spacing: 10) {
             HStack {
                 Text("Planned hours").foregroundStyle(Theme.muted)
                 Spacer()
-                Text("\(total.formatted(.number.precision(.fractionLength(0...1)))) h this week").foregroundStyle(Theme.ink)
+                Text("\(num(total)) h this week" + (doneTotal > 0 ? " · \(num(doneTotal)) h done" : "")).foregroundStyle(Theme.ink)
             }
             .font(.system(size: 12))
             HStack(alignment: .bottom, spacing: 8) {
                 ForEach(load) { d in
                     Button { selected = isSelected(d.day) ? nil : d.day } label: {
                     VStack(spacing: 5) {
-                        RoundedRectangle(cornerRadius: 4)
-                            .fill(d.short ? Theme.warn : Theme.slate.opacity(d.hours > 0 ? 1 : 0.25))
-                            .opacity(selected == nil || isSelected(d.day) ? 1 : 0.35)
-                            .frame(height: max(4, 52 * d.hours / maxHours))
+                        let barHeight = max(4, 78 * d.hours / maxHours)
+                        let doneShare = d.hours > 0 ? d.doneHours / d.hours : 0
+                        VStack(spacing: 0) {
+                            Rectangle().fill(d.short ? Theme.warn : Theme.slate.opacity(d.hours > 0 ? 1 : 0.25))
+                            if doneShare > 0 { Rectangle().fill(Theme.done).frame(height: barHeight * doneShare) }   // finished work, same bar
+                        }
+                        .frame(height: barHeight).clipShape(RoundedRectangle(cornerRadius: 4))
+                        .opacity(selected == nil || isSelected(d.day) ? 1 : 0.35)
                         Text(d.day.formatted(.dateTime.weekday(.narrow)))
                             .font(.system(size: 11, weight: Calendar.current.isDateInToday(d.day) ? .bold : .regular))
                             .foregroundStyle(Calendar.current.isDateInToday(d.day) || isSelected(d.day) ? Theme.ink : Theme.muted)
@@ -680,10 +764,10 @@ struct WeekChart: View {
                     .frame(maxWidth: .infinity, alignment: .bottom).contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("\(d.day.formatted(.dateTime.weekday(.wide))), \(d.hours.formatted(.number.precision(.fractionLength(0...1)))) hours planned")
+                    .accessibilityLabel("\(d.day.formatted(.dateTime.weekday(.wide))), \(d.hours.formatted(.number.precision(.fractionLength(0...1)))) hours planned" + (d.doneHours > 0 ? ", \(num(d.doneHours)) done" : ""))
                 }
             }
-            .frame(height: 70, alignment: .bottom)
+            .frame(height: 96, alignment: .bottom)
         }
         .padding(14).background(Theme.chip, in: RoundedRectangle(cornerRadius: 18))
     }
@@ -693,6 +777,7 @@ struct WeekChart: View {
 struct DayInfo: View {
     let day: Date?
     let plans: [Plan]
+    var done: Set<String> = []
     var canClear = true
     let onClear: () -> Void
     private var cal: Calendar { .current }
@@ -700,7 +785,6 @@ struct DayInfo: View {
     var body: some View {
         if let day {
             let items = Planner.sessions(on: day, in: plans)
-            let due = plans.filter { cal.isDate($0.assignment.due, inSameDayAs: day) }
             let hours = items.reduce(0) { $0 + $1.session.duration } / 3600
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
@@ -709,25 +793,25 @@ struct DayInfo: View {
                     Spacer()
                     if canClear { Button("Show all", action: onClear).font(.system(size: 12)).foregroundStyle(Theme.slate) }
                 }
-                Text(items.isEmpty ? "Nothing planned. A free day." : "\(hours.formatted(.number.precision(.fractionLength(0...1)))) h across \(items.count) session\(items.count == 1 ? "" : "s")")
+                let doneHours = items.filter { done.contains($0.plan.id) }.reduce(0) { $0 + $1.session.duration } / 3600
+                Text(items.isEmpty ? "Nothing planned. A free day." : "\(hours.formatted(.number.precision(.fractionLength(0...1)))) h across \(items.count) session\(items.count == 1 ? "" : "s")" + (doneHours > 0 ? " · \(doneHours.formatted(.number.precision(.fractionLength(0...1)))) h done" : ""))
                     .font(.system(size: 12)).foregroundStyle(Theme.muted)
                 ForEach(Array(items.enumerated()), id: \.offset) { _, it in
+                    let finished = done.contains(it.plan.id)
                     HStack(spacing: 8) {
-                        Circle().fill(Theme.accent(for: it.plan.assignment.course)).frame(width: 7, height: 7)
+                        if finished { Image(systemName: "checkmark.circle.fill").font(.system(size: 9)).foregroundStyle(Theme.done) }
+                        else { Circle().fill(Theme.accent(for: it.plan.assignment.course)).frame(width: 7, height: 7) }
                         Text("\(it.session.start.formatted(.dateTime.hour().minute())) – \(it.session.end.formatted(.dateTime.hour().minute()))")
                             .font(.system(size: 12)).monospacedDigit().foregroundStyle(Theme.muted)
-                        Text(it.plan.assignment.title).font(.system(size: 14)).foregroundStyle(Theme.ink).lineLimit(1)
+                        Text(it.plan.assignment.title).font(.system(size: 14)).foregroundStyle(finished ? Theme.muted : Theme.ink)
+                            .strikethrough(finished).lineLimit(1)
                     }
-                }
-                if !due.isEmpty {
-                    Text("Due this day: " + due.map(\.assignment.title).joined(separator: ", "))
-                        .font(.system(size: 12)).foregroundStyle(Theme.warn)
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14).overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(Theme.hairline, lineWidth: 0.5))
         } else {
-            Text("Tap a day in the chart to see only what you need to do that day.")
+            Text("Tap a day to see your daily tasks")
                 .font(.system(size: 12)).foregroundStyle(Theme.muted)
         }
     }
@@ -790,6 +874,10 @@ struct PlanRow: View {
                 Text("Cuts into your safety margin").font(.system(size: 12)).foregroundStyle(Theme.warn).padding(.leading, 34)
             }
             FlowLayout(spacing: 6) {
+                if plan.sessions.isEmpty {
+                    Text("ASAP").font(.system(size: 12, weight: .semibold)).foregroundStyle(tint)
+                        .padding(.horizontal, 9).padding(.vertical, 3).background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
+                }
                 ForEach(plan.sessions, id: \.start) { s in
                     Text("\(s.start.formatted(.dateTime.weekday(.abbreviated).hour().minute())) – \(s.end.formatted(.dateTime.hour().minute()))")
                         .font(.system(size: 12)).foregroundStyle(tint)

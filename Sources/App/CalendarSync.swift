@@ -19,7 +19,7 @@ enum CalendarSync {
     static func sync(_ plans: [Plan]) async throws -> Int {
         let store = EKEventStore()
         guard try await store.requestFullAccessToEvents() else {
-            throw Failure(errorDescription: "Calendar access denied. Enable it in Settings > Privacy > Calendars.")
+            throw Failure(errorDescription: "Calendar access is off. Turn it on in Settings > Privacy & Security > Calendars.")
         }
         let cal = try studyCalendar(store)
         let today = Calendar.current.startOfDay(for: .now)
@@ -62,7 +62,7 @@ enum CalendarSync {
 
     /// sync() as a user-facing status line.
     static func run(_ plans: [Plan]) async -> String {
-        do { let n = try await sync(plans); return "Added \(n) session\(n == 1 ? "" : "s") to the \"\(calendarTitle)\" calendar." }
+        do { let n = try await sync(plans); return "Added \(n) session\(n == 1 ? "" : "s") to your \(calendarTitle) calendar." }
         catch { return error.localizedDescription }
     }
 
@@ -71,7 +71,7 @@ enum CalendarSync {
         let c = EKCalendar(for: .event, eventStore: store)
         c.title = calendarTitle
         guard let source = store.defaultCalendarForNewEvents?.source ?? store.sources.first(where: { $0.sourceType == .local }) else {
-            throw Failure(errorDescription: "No calendar account available.")
+            throw Failure(errorDescription: "Couldn't find a calendar account to add them to.")
         }
         c.source = source
         try store.saveCalendar(c, commit: true)
