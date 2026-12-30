@@ -6,7 +6,7 @@ import UniformTypeIdentifiers
 
 struct ContentView: View {
     @AppStorage("ics") private var raw = ""          // imported file text, re-parsed on launch
-    @AppStorage("bufferDays") private var bufferDays = 1.0
+    @AppStorage("bufferDays") private var bufferDays = 2.0
     @AppStorage("dayStart") private var dayStart = 9.0
     @AppStorage("dayEnd") private var dayEnd = 22.0
     @AppStorage("maxPerDay") private var maxPerDay = 4.0
@@ -67,7 +67,7 @@ struct ContentView: View {
         UserDefaults(suiteName: WidgetBridge.group)?.removePersistentDomain(forName: WidgetBridge.group)
         Feed.setLinks([])
         UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
-        raw = ""; bufferDays = 1; dayStart = 9; dayEnd = 22; maxPerDay = 4
+        raw = ""; bufferDays = 2; dayStart = 9; dayEnd = 22; maxPerDay = 4
         overridesJSON = "{}"; dismissedJSON = "{}"; autoSync = false; syncStatus = ""; avoidCalendar = false
         coursesJSON = "{}"; outcomesJSON = "[]"; feedStatus = ""; selectedDay = nil; seenHelp = false
     }
@@ -269,8 +269,8 @@ struct HelpView: View {
         Entry(icon: "doc.text", title: "Your due dates", text: "Import a .ics file or paste your Canvas link in Settings. Assignments turn into tasks. Classes and meetings count as busy time."),
         Entry(icon: "book", title: "Study or assignment", text: "Quizzes and exams count as study, so the hours are prep time. Everything else is an assignment, and the hours are the work itself. If both want the same free time, study goes first. If it guesses wrong, tap the task and change its type."),
         Entry(icon: "clock", title: "Hour estimates", text: "Hours are a guess from the title. An exam is about 10, a quiz about 2. Tap any assignment to change them."),
-        Entry(icon: "calendar", title: "Finding time", text: "Sessions are placed backward from each due date. They stay inside your work window, stay off your classes and calendar events, and never go over your daily max."),
-        Entry(icon: "shield", title: "Safety margin", text: "Work is planned to finish a few days early, so a long estimate, a sick day or a failed upload doesn't put you behind. If there isn't room, sessions spill into the margin and the row tells you."),
+        Entry(icon: "calendar", title: "Finding time", text: "Sessions are placed backward from each due date. They stay inside your work window, stay off your classes and calendar events, and never put more than your daily max on one assignment."),
+        Entry(icon: "shield", title: "Safety margin", text: "Work is planned to finish early (2 days, unless you change it), so a long estimate, a sick day or a failed upload doesn't put you behind. If there isn't room, sessions spill into the margin and the row tells you."),
     ]
     private let use = [
         Entry(icon: "chart.bar", title: "Tap a day to see your daily tasks", text: "See just that day: its sessions and total hours. Tap it again or hit Show all to clear it."),
@@ -430,6 +430,22 @@ struct ActionRow: View {
     }
 }
 
+/// Opens a web page in the browser.
+struct LinkRow: View {
+    let title: String
+    let url: String
+    var body: some View {
+        Link(destination: URL(string: url)!) {
+            HStack {
+                Text(title).font(.system(size: 16))
+                Spacer()
+                Image(systemName: "arrow.up.right").font(.system(size: 12, weight: .semibold)).accessibilityHidden(true)
+            }
+            .foregroundStyle(Theme.slate).padding(16).contentShape(Rectangle())
+        }
+    }
+}
+
 struct ProTag: View {
     var body: some View {
         Text("Pro").font(.system(size: 10, weight: .bold)).foregroundStyle(Theme.slate)
@@ -555,7 +571,7 @@ struct SettingsView: View {
                 timeRow("End", $dayEnd, isEnd: true)
             }
             SheetSection(title: "Pacing", footer: "Work is planned to finish this many days before it's due, so a long estimate or a sick day doesn't put you behind.") {
-                StepRow(label: "Max per day", value: "\(Int(maxPerDay)) h",
+                StepRow(label: "Max per day, each task", value: "\(Int(maxPerDay)) h",
                         minus: { maxPerDay = max(1, maxPerDay - 1) }, plus: { maxPerDay = min(12, maxPerDay + 1) })
                 RowDivider()
                 StepRow(label: "Safety margin", value: bufferDays == 0 ? "None" : "\(Int(bufferDays)) day\(bufferDays == 1 ? "" : "s")",
@@ -614,6 +630,11 @@ struct SettingsView: View {
                 ActionRow(title: links.isEmpty ? "Save and refresh" : "Add feed") {
                     if addLink(newLink) { newLink = "" }
                 }
+            }
+            SheetSection(title: "About") {
+                LinkRow(title: "Privacy policy", url: "https://cadentate.github.io/College-Assignment-Tracker/privacy-policy")
+                RowDivider()
+                LinkRow(title: "Support", url: "https://cadentate.github.io/College-Assignment-Tracker/support")
             }
         }
         .presentationDetents([.medium, .large])

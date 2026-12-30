@@ -5,10 +5,10 @@ Need help? Email startbyappsupport@gmail.com. We reply within two business days.
 ## Common questions
 
 **How do I get my calendar into Startby?**
-Import a .ics file from Settings, or paste your school's calendar feed link (in Canvas: Calendar > Calendar Feed). You can also tap "Try sample data" to look around first.
+Import a .ics file from Settings, or paste your school's calendar feed link (in Canvas: Calendar > Calendar Feed).
 
 **Why does a task say it cuts into my safety margin?**
-Startby plans to finish a few days before the due date. If there isn't enough free time before then, it uses part of that margin and tells you.
+Startby plans to finish 2 days before the due date, unless you change it. If there isn't enough free time before then, it uses part of that margin and tells you.
 
 **Is my data synced to other devices?**
 Not yet. Your data stays on the device where you use Startby.

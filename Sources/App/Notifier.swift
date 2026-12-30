@@ -1,9 +1,11 @@
 import UserNotifications
 
 enum Notifier {
-    /// Replaces all pending reminders with `reminders`. Asks for permission on first use.
+    /// Replaces all pending reminders with `reminders`. Asks for permission once there is something to schedule.
     static func schedule(_ reminders: [Reminder]) async {
         let c = UNUserNotificationCenter.current()
+        // Nothing to remind about yet (first launch), so don't ask for permission.
+        guard !reminders.isEmpty else { c.removeAllPendingNotificationRequests(); return }
         guard (try? await c.requestAuthorization(options: [.alert, .sound])) == true else { return }
         c.removeAllPendingNotificationRequests()
         for r in reminders {
