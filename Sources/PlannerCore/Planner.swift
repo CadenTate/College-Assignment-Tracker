@@ -10,7 +10,6 @@ enum TaskKind: String, Codable {
     case study, complete
 
     var verb: String { self == .study ? "study" : "complete" }
-    var badge: String { self == .study ? "Study" : "Assignment" }
 
     // "final" alone means the exam; "final project" is caught by the assignment words first.
     private static let completeWords = ["project", "paper", "essay", "report", "lab", "homework", "hw", "assignment",
@@ -138,11 +137,20 @@ enum Planner {
             func fill(_ from: Date, _ to: Date, forward: Bool) {
                 guard from < to else { return }
                 var gaps = freeGaps(from: from, to: to, taken: taken + sessions, settings: settings, calendar: cal)
-                while need >= minSession, !gaps.isEmpty {
+                while need > 1, !gaps.isEmpty {   // seconds, so rounding can't leave a sliver
                     let g = forward ? gaps.removeFirst() : gaps.removeLast()
                     let day = cal.startOfDay(for: g.start)
-                    let len = min(g.duration, need, maxSession, settings.maxPerDayHours * 3600 - perDay[day, default: 0])
-                    if len < minSession { continue }
+                    let room = min(g.duration, maxSession, settings.maxPerDayHours * 3600 - perDay[day, default: 0])
+                    // A leftover too short to be its own session borrows time from the earliest one that can spare it.
+                    let borrow = minSession - need
+                    if borrow > 0, room >= minSession,
+                       let i = sessions.indices.filter({ sessions[$0].duration >= minSession + borrow }).min(by: { sessions[$0].start < sessions[$1].start }) {
+                        perDay[cal.startOfDay(for: sessions[i].start), default: 0] -= borrow
+                        sessions[i] = DateInterval(start: sessions[i].start.addingTimeInterval(borrow), end: sessions[i].end)
+                        need = minSession
+                    }
+                    let len = min(room, need)
+                    if len < min(minSession, need) { continue }
                     perDay[day, default: 0] += len
                     let used = forward ? DateInterval(start: g.start, duration: len) : DateInterval(start: g.end.addingTimeInterval(-len), duration: len)
                     sessions.append(used)
@@ -157,7 +165,7 @@ enum Planner {
             fill(max(now, deadline), a.due, forward: true)
             let intoBuffer = sessions.contains { $0.end > deadline }
             taken += sessions
-            result.append(Plan(assignment: a, hours: hours, sessions: merged(sessions), shortfall: need / 3600, bufferDays: buffer, kind: kindOf(a), intoBuffer: intoBuffer))
+            result.append(Plan(assignment: a, hours: hours, sessions: merged(sessions), shortfall: need > 1 ? need / 3600 : 0, bufferDays: buffer, kind: kindOf(a), intoBuffer: intoBuffer))
         }
         return result.sorted { ($0.start ?? .distantPast) < ($1.start ?? .distantPast) }
     }

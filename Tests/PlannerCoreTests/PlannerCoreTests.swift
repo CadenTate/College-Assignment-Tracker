@@ -284,4 +284,19 @@ final class PlannerCoreTests: XCTestCase {
         XCTAssertTrue(p.assignments.contains { TaskKind.guess($0.title) == .study })
         XCTAssertTrue(p.assignments.contains { TaskKind.guess($0.title) == .complete })
     }
+
+    /// A leftover shorter than one session used to be reported as time that doesn't fit, even with days free.
+    func testNoFalseShortageFromShortLeftovers() {
+        let start = d("20261019T090000Z")
+        for minute in stride(from: 0, to: 13 * 60, by: 7) {
+            for title in ["HW 5", "Essay", "Quiz"] {
+                let now = start.addingTimeInterval(Double(minute) * 60)
+                let a = Assignment(id: "a", title: title, due: d("20261022T235900Z"), course: nil)
+                let p = Planner.plans([a], busy: [], bufferDays: 3, now: now, calendar: cal)[0]
+                XCTAssertEqual(p.shortfall, 0, "\(title) at +\(minute) min")
+                XCTAssertEqual(p.sessions.reduce(0) { $0 + $1.duration }, p.hours * 3600, accuracy: 2)
+                XCTAssertTrue(p.sessions.allSatisfy { $0.duration >= Planner.minSession - 1 && $0.start >= now })
+            }
+        }
+    }
 }

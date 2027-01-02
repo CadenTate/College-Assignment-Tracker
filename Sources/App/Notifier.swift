@@ -1,12 +1,15 @@
 import UserNotifications
 
 enum Notifier {
-    /// Replaces all pending reminders with `reminders`. Asks for permission once there is something to schedule.
+    static func status() async -> UNAuthorizationStatus { await UNUserNotificationCenter.current().notificationSettings().authorizationStatus }
+    /// Shows the system permission prompt. Only called after the user taps a button that says so.
+    static func ask() async { _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) }
+
+    /// Replaces all pending reminders with `reminders`. Does nothing until reminders are turned on.
     static func schedule(_ reminders: [Reminder]) async {
         let c = UNUserNotificationCenter.current()
-        // Nothing to remind about yet (first launch), so don't ask for permission.
         guard !reminders.isEmpty else { c.removeAllPendingNotificationRequests(); return }
-        guard (try? await c.requestAuthorization(options: [.alert, .sound])) == true else { return }
+        guard await status() == .authorized else { return }
         c.removeAllPendingNotificationRequests()
         for r in reminders {
             let content = UNMutableNotificationContent()

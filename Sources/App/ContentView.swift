@@ -30,6 +30,10 @@ struct ContentView: View {
     @State private var showSettings = false
     @State private var editing: Plan?
     @State private var error: String?
+    @AppStorage("reminderCardClosed") private var reminderCardClosed = false
+    @State private var reminders: UNAuthorizationStatus?
+    @State private var completing: Set<String> = []      // checked off, still on screen while the check shows
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var settings: Settings { Settings(dayStartHour: dayStart, dayEndHour: dayEnd, maxPerDayHours: maxPerDay) }
     var overrides: [String: Override] {
@@ -69,12 +73,20 @@ struct ContentView: View {
         UNUserNotificationCenter.current().removeAllPendingNotificationRequests()
         raw = ""; bufferDays = 2; dayStart = 9; dayEnd = 22; maxPerDay = 4
         overridesJSON = "{}"; dismissedJSON = "{}"; autoSync = false; syncStatus = ""; avoidCalendar = false
-        coursesJSON = "{}"; outcomesJSON = "[]"; feedStatus = ""; selectedDay = nil; seenHelp = false
+        coursesJSON = "{}"; outcomesJSON = "[]"; feedStatus = ""; selectedDay = nil; seenHelp = false; reminderCardClosed = false
     }
 
     /// Free: done right away. Pro: ask how long it took, so estimates can learn.
     func markDone(_ p: Plan) {
-        if pro.isPro { finishing = p } else { dismissed[p.id] = "done" }
+        if pro.isPro { finishing = p } else { complete(p.id) }
+    }
+    /// Shows the check for a moment, then moves the task to the done list.
+    func complete(_ id: String) {
+        guard completing.insert(id).inserted else { return }
+        Task {
+            try? await Task.sleep(for: .milliseconds(450))
+            withAnimation(reduceMotion ? nil : .snappy(duration: 0.3)) { dismissed[id] = "done"; completing.remove(id) }
+        }
     }
     var dismissedItems: [(Assignment, String)] {
         let gone = dismissed
@@ -92,6 +104,25 @@ struct ContentView: View {
             calendarBusy = []; avoidCalendar = false
             calendarStatus = "Calendar access is off. You can turn it on in Settings > Privacy & Security > Calendars."
         }
+    }
+
+    /// Downloads a pasted link and saves it only if it works. Returns what went wrong, or nil.
+    func connect(_ link: String) async -> String? {
+        let t = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let text = try await Feed.fetch(t)
+            let status = Feed.setLinks(pro.isPro ? Feed.links().filter { $0 != t } + [t] : [t])
+            guard status == errSecSuccess else { return "Couldn't save the link to the Keychain (error \(status))." }
+            raw = text
+            feedStatus = "Updated \(Date.now.formatted(date: .omitted, time: .shortened))"
+            return nil
+        } catch { return error.localizedDescription }
+    }
+
+    func turnOnReminders() async {
+        await Notifier.ask()
+        reminders = await Notifier.status()
+        await Notifier.schedule(Reminders.build(plans))
     }
 
     /// Re-downloads the saved feed, if any. A failed refresh keeps the last good data.
@@ -115,7 +146,9 @@ struct ContentView: View {
             .frame(minWidth: 460, minHeight: 560)
             #endif
             .tint(Theme.slate)
-            .task(id: scenePhase) { if scenePhase == .active { await refreshFeed() } }
+            .task(id: scenePhase) { if scenePhase == .active { reminders = await Notifier.status(); await refreshFeed() } }
+            .sensoryFeedback(.success, trigger: completing) { old, new in new.count > old.count }
+            .sensoryFeedback(.selection, trigger: selectedDay)
             .task(id: "\(scenePhase)-\(avoidCalendar)-\(pro.isPro)") { if scenePhase == .active { await refreshCalendar() } }
             .onReceive(NotificationCenter.default.publisher(for: .EKEventStoreChanged)) { _ in Task { await refreshCalendar() } }
             .task(id: "\(raw.hashValue)-\(bufferDays)-\(dayStart)-\(dayEnd)-\(maxPerDay)-\(overridesJSON)-\(dismissedJSON)-\(autoSync)-\(calendarBusy.hashValue)-\(pro.isPro)-\(coursesJSON)-\(outcomesJSON)") {
@@ -130,12 +163,6 @@ struct ContentView: View {
                         .labelStyle(.iconOnly).foregroundStyle(Theme.ink)
                 }
             }
-            .sheet(isPresented: $showSettings) {
-                SettingsView(dayStart: $dayStart, dayEnd: $dayEnd, maxPerDay: $maxPerDay, autoSync: $autoSync, avoidCalendar: $avoidCalendar, calendarStatus: calendarStatus, syncStatus: $syncStatus, feedStatus: $feedStatus, onFeedChange: refreshFeed, onImport: { later { picking = true } }, onSample: { raw = SampleData.ics(); showSettings = false }, onResetAll: { resetAllData(); showSettings = false }, onHelp: { later { showHelp = true } },
-                             courses: Binding(get: { courses }, set: { courses = $0 }), courseNames: courseNames,
-                             outcomeCount: outcomes.count, onResetLearning: { outcomes = [] }, plans: plans, bufferDays: $bufferDays)
-                    .environmentObject(pro)
-            }
             .sheet(isPresented: $showHelp) { HelpView() }
             .onAppear { if !seenHelp { seenHelp = true; showHelp = true } }
             .sheet(item: $finishing) { p in
@@ -144,7 +171,7 @@ struct ContentView: View {
                         let info = Planner.estimateInfo(p.assignment.title)
                         outcomes = Array((outcomes + [Outcome(key: info.key, base: info.hours, actual: actual)]).suffix(200))
                     }
-                    dismissed[p.id] = "done"
+                    complete(p.id)
                 }
             }
             .sheet(item: $editing) { p in
@@ -160,6 +187,22 @@ struct ContentView: View {
             }
             .alert("Import failed", isPresented: Binding(get: { error != nil }, set: { _ in error = nil })) { } message: { Text(error ?? "") }
         }
+        .accessibilityHidden(showSettings)
+        .overlay { settingsMenu }
+    }
+
+    /// Slides in from the right over the whole screen. Closes with the back arrow or a swipe to the right.
+    private var settingsMenu: some View {
+        ZStack {
+            if showSettings {
+                SettingsView(dayStart: $dayStart, dayEnd: $dayEnd, maxPerDay: $maxPerDay, autoSync: $autoSync, avoidCalendar: $avoidCalendar, calendarStatus: calendarStatus, syncStatus: $syncStatus, feedStatus: $feedStatus, onFeedChange: refreshFeed, onImport: { showSettings = false; picking = true }, onSample: { raw = SampleData.ics(); showSettings = false }, onResetAll: { resetAllData(); showSettings = false }, onHelp: { showHelp = true }, onClose: { showSettings = false },
+                             courses: Binding(get: { courses }, set: { courses = $0 }), courseNames: courseNames,
+                             onResetLearning: { outcomes = [] }, plans: plans, bufferDays: $bufferDays, reminders: reminders, onReminders: turnOnReminders, onConnect: connect)
+                    .accessibilityAction(.escape) { showSettings = false }
+                    .transition(reduceMotion ? .opacity : .move(edge: .trailing))
+            }
+        }
+        .animation(.snappy(duration: 0.3), value: showSettings)
     }
 
 
@@ -194,8 +237,13 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 14) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(Date.now.formatted(.dateTime.weekday(.wide).month().day())).font(.footnote).foregroundStyle(Theme.muted)
-                        Text("Your week").display(34).foregroundStyle(Theme.ink)
+                        if let next = all.first {
+                            Button { editing = next } label: { NextUp(plan: next) }.buttonStyle(PressStyle())
+                        } else {
+                            Text(raw.isEmpty ? "Startby" : allPlans.isEmpty ? "Nothing due yet" : "Nothing left to start").display(.largeTitle).foregroundStyle(Theme.ink)
+                        }
                     }
+                    if reminders == .notDetermined && !reminderCardClosed && !all.isEmpty { reminderCard }
                     if !allPlans.isEmpty { WeekChart(load: Planner.dailyLoad(allPlans, done: doneIDs), selected: $selectedDay) }
                     if allPlans.isEmpty { emptyState } else { DayInfo(day: selectedDay ?? (wide ? Calendar.current.startOfDay(for: .now) : nil), plans: allPlans, done: doneIDs, canClear: selectedDay != nil, onClear: { selectedDay = nil }) }
                 }
@@ -203,7 +251,7 @@ struct ContentView: View {
 
     @ViewBuilder private func rows(_ ps: [Plan]) -> some View {
                 ForEach(Array(ps.enumerated()), id: \.element.id) { i, p in
-                    PlanRow(plan: p, edited: overrides[p.id] != nil, onDone: { markDone(p) })
+                    PlanRow(plan: p, edited: overrides[p.id] != nil, done: completing.contains(p.id), onDone: { markDone(p) })
                         .contentShape(Rectangle())
                         .onTapGesture { editing = p }
                         .swipeActions(edge: .trailing) {
@@ -238,89 +286,144 @@ struct ContentView: View {
                 }
     }
 
-    /// Runs after the Settings sheet has finished closing, so a second sheet or picker can open.
-    private func later(_ work: @escaping () -> Void) {
-        showSettings = false
-        Task { try? await Task.sleep(for: .milliseconds(450)); work() }
-    }
-
     private let rowInsets = EdgeInsets(top: 0, leading: 20, bottom: 0, trailing: 20)
 
-    private var emptyState: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text("Start your first plan").font(.system(size: 17, weight: .semibold)).foregroundStyle(Theme.ink)
-            Text("Import a .ics file or paste your Canvas link in Settings.").font(.subheadline).foregroundStyle(Theme.muted)
-            HStack {
-                Button("Import file") { picking = true }
-                #if DEBUG
-                Button("Try sample data") { raw = SampleData.ics() }
-                #endif
+    private var reminderCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Want a reminder when it's time to start?").font(.headline).foregroundStyle(Theme.ink)
+            HStack(spacing: 20) {
+                Button("Remind me") { Task { await turnOnReminders() } }.fontWeight(.semibold)
+                Button("Not now") { reminderCardClosed = true }.foregroundStyle(Theme.muted)
             }
-            .buttonStyle(.bordered).padding(.top, 4)
+            .font(.subheadline).buttonStyle(.borderless).padding(.top, 2)
         }
-        .padding(.top, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(14).background(Theme.chip, in: RoundedRectangle(cornerRadius: 18))
+    }
+
+    @ViewBuilder private var emptyState: some View {
+        if raw.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                Text("Start your first plan").font(.headline).foregroundStyle(Theme.ink)
+                VStack(spacing: 0) {
+                    LinkField(onConnect: connect)
+                    RowDivider()
+                    ActionRow(title: "Import a .ics file") { picking = true }
+                    #if DEBUG
+                    RowDivider()
+                    ActionRow(title: "Try sample data") { raw = SampleData.ics() }
+                    #endif
+                }
+                .buttonStyle(.borderless).background(Theme.chip, in: RoundedRectangle(cornerRadius: 16))
+                Text("In a browser: Canvas > Calendar > Calendar Feed")
+                    .font(.footnote).foregroundStyle(Theme.muted)
+                if !feedStatus.isEmpty { Text(feedStatus).font(.footnote).foregroundStyle(Theme.warn) }
+            }
+            .padding(.top, 10)
+        } else {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("New assignments will show up here.")
+                    .font(.subheadline).foregroundStyle(Theme.muted)
+                if !feedStatus.isEmpty { Text(feedStatus).font(.footnote).foregroundStyle(Theme.muted) }
+            }
+            .padding(.top, 10)
+        }
     }
 
 }
 
 struct HelpView: View {
-    private struct Entry: Identifiable { let id = UUID(); let icon: String; let title: String; let text: String }
-    private let how = [
-        Entry(icon: "doc.text", title: "Your due dates", text: "Import a .ics file or paste your Canvas link in Settings. Assignments turn into tasks. Classes and meetings count as busy time."),
-        Entry(icon: "book", title: "Study or assignment", text: "Quizzes and exams count as study, so the hours are prep time. Everything else is an assignment, and the hours are the work itself. If both want the same free time, study goes first. If it guesses wrong, tap the task and change its type."),
-        Entry(icon: "clock", title: "Hour estimates", text: "Hours are a guess from the title. An exam is about 10, a quiz about 2. Tap any assignment to change them."),
-        Entry(icon: "calendar", title: "Finding time", text: "Sessions are placed backward from each due date. They stay inside your work window, stay off your classes and calendar events, and never put more than your daily max on one assignment."),
-        Entry(icon: "shield", title: "Safety margin", text: "Work is planned to finish early (2 days, unless you change it), so a long estimate, a sick day or a failed upload doesn't put you behind. If there isn't room, sessions spill into the margin and the row tells you."),
-    ]
-    private let use = [
-        Entry(icon: "chart.bar", title: "Tap a day to see your daily tasks", text: "See just that day: its sessions and total hours. Tap it again or hit Show all to clear it."),
-        Entry(icon: "pencil", title: "Tap an assignment", text: "Change its hours or safety margin, just for that one."),
-        Entry(icon: "hand.draw", title: "Swipe an assignment left", text: "Mark it done or hide it. Both stay listed at the bottom, and you can restore them."),
-        Entry(icon: "bell", title: "Reminders", text: "You get a notification when each session starts, plus a morning summary. Turn on calendar sync in Settings to see sessions in the Calendar app."),
-    ]
+    @AppStorage("bufferDays") private var bufferDays = 2.0
 
     var body: some View {
         SheetScaffold(title: "How it works") {
-            group("The basics", how)
-            group("Using it", use)
-            VStack(alignment: .leading, spacing: 8) {
-                Text("Reading the colors").font(.footnote).foregroundStyle(Theme.muted)
-                VStack(alignment: .leading, spacing: 10) {
-                    legend(Theme.slate, "Each course gets its own color. The bar shows how much of the work fits.")
-                    legend(Theme.warn, "Red means the work can't all fit before the deadline. The row shows how many hours are short, or ASAP if there's no time left at all.")
+            card(bufferDays == 0 ? "Finish by the due date" : "Finish \(Int(bufferDays)) day\(bufferDays == 1 ? "" : "s") early") { MarginPicture(days: bufferDays) }
+            card("Read the bars") {
+                HStack(spacing: 24) {
+                    bar(Theme.slate, "Planned"); bar(Theme.done, "Done"); bar(Theme.warn, "Won't fit")
                 }
-                .padding(16).frame(maxWidth: .infinity, alignment: .leading).background(Theme.chip, in: RoundedRectangle(cornerRadius: 16))
             }
-            Text("Estimates are just guesses. If a plan looks too tight or too loose, change the hours or the safety margin. This app isn't affiliated with or endorsed by Instructure or Canvas.")
-                .font(.system(size: 12)).foregroundStyle(Theme.muted)
+            card("Tap to edit, swipe to finish") { swipe }
+            Text("Hours are estimates. Not affiliated with Canvas or Instructure.").font(.footnote).foregroundStyle(Theme.muted)
         }
         .presentationDetents([.large])
     }
 
-    private func legend(_ c: Color, _ t: String) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Circle().fill(c).frame(width: 10, height: 10).padding(.top, 5)
-            Text(t).font(.system(size: 14)).foregroundStyle(Theme.ink)
+    private func card<C: View>(_ title: String, @ViewBuilder _ picture: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text(title).font(.headline).foregroundStyle(Theme.ink)
+            picture().dynamicTypeSize(...DynamicTypeSize.xxxLarge)
         }
+        .padding(16).frame(maxWidth: .infinity, alignment: .leading).background(Theme.chip, in: RoundedRectangle(cornerRadius: 16))
     }
 
-    private func group(_ title: String, _ items: [Entry]) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.footnote).foregroundStyle(Theme.muted)
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(items.enumerated()), id: \.element.id) { i, e in
-                    if i > 0 { RowDivider() }
-                    HStack(alignment: .top, spacing: 14) {
-                        Image(systemName: e.icon).font(.system(size: 16)).foregroundStyle(Theme.slate).frame(width: 22).padding(.top, 2)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(e.title).font(.system(size: 16, weight: .semibold)).tracking(-0.2).foregroundStyle(Theme.ink)
-                            Text(e.text).font(.system(size: 14)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
-                        }
-                    }
-                    .padding(16)
+    private func bar(_ c: Color, _ label: String) -> some View {
+        VStack(spacing: 6) {
+            RoundedRectangle(cornerRadius: 4).fill(c).frame(width: 44, height: 52)
+            Text(label).font(.footnote).foregroundStyle(Theme.ink)
+        }
+        .frame(maxWidth: .infinity).accessibilityElement(children: .combine)
+    }
+
+    private var swipe: some View {
+        HStack(alignment: .top, spacing: 6) {
+            HStack(spacing: 10) {
+                Circle().strokeBorder(Theme.slate, lineWidth: 1.5).frame(width: 20, height: 20)
+                Text("Quiz 3").font(.subheadline.weight(.semibold)).foregroundStyle(Theme.ink)
+                Spacer(minLength: 0)
+                Image(systemName: "arrow.left").font(.subheadline).foregroundStyle(Theme.muted)
+            }
+            .padding(.horizontal, 12).frame(height: 48).background(Theme.paper, in: RoundedRectangle(cornerRadius: 8))
+            action("checkmark", Theme.done, "Done")
+            action("eye.slash", Theme.muted, "Hide")
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Tap a task to edit it. Swipe it left to mark it done or hide it.")
+    }
+
+    private func action(_ icon: String, _ c: Color, _ label: String) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: icon).font(.body.weight(.semibold)).foregroundStyle(Theme.paper)
+                .frame(width: 56, height: 48).background(c, in: RoundedRectangle(cornerRadius: 8))
+            Text(label).font(.footnote).foregroundStyle(Theme.ink)
+        }
+    }
+}
+
+/// Work, then the days kept spare, then the due date. The spare part grows with `days`.
+struct MarginPicture: View {
+    let days: Double
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 8) {
+            part("Work") {
+                HStack(spacing: 6) {
+                    RoundedRectangle(cornerRadius: 4).fill(Theme.slate)
+                    RoundedRectangle(cornerRadius: 4).fill(Theme.slate)
+                }
+                .frame(width: 80)
+            }
+            if days > 0 {
+                part("Spare") {
+                    RoundedRectangle(cornerRadius: 4).strokeBorder(Theme.muted, style: StrokeStyle(lineWidth: 1, dash: [4, 3]))
+                        .overlay { Text("\(Int(days)) day\(days == 1 ? "" : "s")").font(.caption).foregroundStyle(Theme.ink).lineLimit(1).minimumScaleFactor(0.7).padding(.horizontal, 4) }
+                        .frame(width: 52 + min(days, 14) * 7)
                 }
             }
-            .background(Theme.chip, in: RoundedRectangle(cornerRadius: 16))
+            part("Due") { Image(systemName: "flag.fill").font(.title2).foregroundStyle(Theme.warn) }
+            Spacer(minLength: 0)
+        }
+        .dynamicTypeSize(...DynamicTypeSize.xxxLarge)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.25), value: days)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(days == 0 ? "Work ends by the due date" : "Work ends \(Int(days)) day\(days == 1 ? "" : "s") before the due date")
+    }
+
+    private func part<C: View>(_ label: String, @ViewBuilder _ shape: () -> C) -> some View {
+        VStack(spacing: 6) {
+            shape().frame(height: 36)
+            Text(label).font(.footnote).foregroundStyle(Theme.ink)
         }
     }
 }
@@ -329,6 +432,7 @@ struct HelpView: View {
 struct SheetScaffold<Content: View>: View {
     let title: String
     var subtitle: String?
+    var onBack: (() -> Void)? = nil
     var onInfo: (() -> Void)? = nil
     var showsDone = true
     @ViewBuilder var content: Content
@@ -338,18 +442,29 @@ struct SheetScaffold<Content: View>: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 22) {
                 HStack(alignment: onInfo != nil ? .center : .top) {
+                    if let onBack {
+                        Button(action: onBack) {
+                            Image(systemName: "chevron.left").font(.title3.weight(.semibold)).foregroundStyle(Theme.slate)
+                                .frame(minWidth: 44, minHeight: 44, alignment: .leading).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain).accessibilityLabel("Close settings")
+                        Spacer()
+                    }
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(title).display(28).foregroundStyle(Theme.ink)
-                        if let subtitle { Text(subtitle).font(.system(size: 12)).foregroundStyle(Theme.muted) }
+                        Text(title).display(.title).foregroundStyle(Theme.ink)
+                        if let subtitle { Text(subtitle).font(.footnote).foregroundStyle(Theme.muted) }
                     }
                     Spacer()
                     if let onInfo {
-                        Button(action: onInfo) { Image(systemName: "info.circle").font(.system(size: 20)).foregroundStyle(Theme.slate) }
+                        Button(action: onInfo) {
+                            Image(systemName: "info.circle").font(.title3).foregroundStyle(Theme.slate)
+                                .frame(minWidth: 44, minHeight: 44, alignment: .trailing).contentShape(Rectangle())
+                        }
                             .buttonStyle(.plain).accessibilityLabel("How it works")
                             .padding(.trailing, showsDone ? 10 : 0)
                     }
                     if showsDone {
-                        Button("Done") { dismiss() }.font(.system(size: 15, weight: .semibold)).foregroundStyle(Theme.slate)
+                        Button("Done") { dismiss() }.font(.system(.subheadline, weight: .semibold)).foregroundStyle(Theme.slate)
                     }
                 }
                 content
@@ -358,23 +473,81 @@ struct SheetScaffold<Content: View>: View {
         }
         .scrollDismissesKeyboard(.interactively)
         #if os(macOS)
-        .frame(minWidth: 500, idealWidth: 520, minHeight: 560, idealHeight: 680)
+        .frame(minWidth: showsDone ? 500 : nil, minHeight: 560)
         #endif
         .background(Theme.paper).presentationBackground(Theme.paper).tint(Theme.slate)
     }
 }
 
 struct SheetSection<Content: View>: View {
-    let title: String
+    var title: String?
     var footer: String?
     @ViewBuilder var content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.footnote).foregroundStyle(Theme.muted)
+            if let title { Text(title).font(.footnote).foregroundStyle(Theme.muted) }
             VStack(spacing: 0) { content }.background(Theme.chip, in: RoundedRectangle(cornerRadius: 16))
-            if let footer { Text(footer).font(.system(size: 12)).foregroundStyle(Theme.muted) }
+            if let footer { Text(footer).font(.footnote).foregroundStyle(Theme.muted) }
         }
+    }
+}
+
+/// Paste box for a Canvas link, with a send button. Checks the link before accepting it.
+struct LinkField: View {
+    let onConnect: (String) async -> String?
+    @State private var link = ""
+    @State private var problem: String?
+    @State private var working = false
+    private var empty: Bool { link.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+    private func submit() {
+        guard !empty, !working else { return }
+        working = true; problem = nil
+        Task { problem = await onConnect(link); working = false; if problem == nil { link = "" } }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                TextField("Canvas calendar feed link", text: $link, prompt: Text("Paste Canvas calendar feed link").foregroundStyle(Theme.muted))
+                    .autocorrectionDisabled()
+                    #if os(iOS)
+                    .textContentType(.URL).keyboardType(.URL).textInputAutocapitalization(.never)
+                    #endif
+                    .font(.callout).submitLabel(.go).onSubmit(submit)
+                if working { ProgressView() } else {
+                    Button(action: submit) {
+                        Image(systemName: "arrow.right.circle.fill").font(.title2).foregroundStyle(Theme.slate).opacity(empty ? 0.35 : 1)
+                    }
+                    .buttonStyle(PressStyle()).disabled(empty).accessibilityLabel("Save link")
+                }
+            }
+            if let problem { Text(problem).font(.footnote).foregroundStyle(Theme.warn) }
+        }
+        .padding(16)
+    }
+}
+
+/// The task to start next, and when. The first thing on the main screen.
+struct NextUp: View {
+    let plan: Plan
+    private var now: Bool { plan.start.map { $0 <= .now.addingTimeInterval(60) } ?? false }
+    private var when: String {
+        guard let s = plan.sessions.first else { return "ASAP. There's no free time left before it's due." }
+        let cal = Calendar.current, time = s.start.formatted(.dateTime.hour().minute())
+        if now { return "Start now, until \(s.end.formatted(.dateTime.hour().minute()))" }
+        if cal.isDateInToday(s.start) { return "Start by \(time) today" }
+        if cal.isDateInTomorrow(s.start) { return "Start by \(time) tomorrow" }
+        return "Start by " + s.start.formatted(.dateTime.weekday(.wide).hour().minute())
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(plan.assignment.title).display(.largeTitle).foregroundStyle(Theme.ink).lineLimit(2).minimumScaleFactor(0.7)
+            Text(when).font(.title3.weight(.semibold)).foregroundStyle(plan.sessions.isEmpty ? Theme.warn : Theme.slate)
+        }
+        .multilineTextAlignment(.leading).frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
     }
 }
 
@@ -397,7 +570,7 @@ struct StepRow: View {
 
     private func round(_ symbol: String, _ action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Image(systemName: symbol).font(.system(size: 12, weight: .bold)).foregroundStyle(Theme.ink)
+            Image(systemName: symbol).font(.system(.footnote, weight: .bold)).foregroundStyle(Theme.ink)
                 .frame(width: 30, height: 30).background(Theme.paper, in: Circle())
         }
         .buttonStyle(.plain).accessibilityLabel(symbol == "minus" ? "Decrease \(label)" : "Increase \(label)")
@@ -405,11 +578,11 @@ struct StepRow: View {
 
     var body: some View {
         HStack {
-            Text(label).font(.system(size: 16)).foregroundStyle(Theme.ink)
+            Text(label).font(.callout).foregroundStyle(Theme.ink)
             Spacer()
             HStack(spacing: 6) {
                 round("minus", minus)
-                Text(value).font(.system(size: 15, weight: .semibold)).monospacedDigit().foregroundStyle(Theme.ink).frame(minWidth: 54)
+                Text(value).font(.system(.subheadline, weight: .semibold)).monospacedDigit().foregroundStyle(Theme.ink).frame(minWidth: 54)
                 round("plus", plus)
             }
         }
@@ -423,7 +596,7 @@ struct ActionRow: View {
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            Text(title).font(.system(size: 16)).foregroundStyle(color)
+            Text(title).font(.callout).foregroundStyle(color)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 16).padding(.vertical, 14).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -437,9 +610,9 @@ struct LinkRow: View {
     var body: some View {
         Link(destination: URL(string: url)!) {
             HStack {
-                Text(title).font(.system(size: 16))
+                Text(title).font(.callout)
                 Spacer()
-                Image(systemName: "arrow.up.right").font(.system(size: 12, weight: .semibold)).accessibilityHidden(true)
+                Image(systemName: "arrow.up.right").font(.system(.footnote, weight: .semibold)).accessibilityHidden(true)
             }
             .foregroundStyle(Theme.slate).padding(16).contentShape(Rectangle())
         }
@@ -448,7 +621,7 @@ struct LinkRow: View {
 
 struct ProTag: View {
     var body: some View {
-        Text("Pro").font(.system(size: 10, weight: .bold)).foregroundStyle(Theme.slate)
+        Text("Pro").font(.system(.caption, weight: .bold)).foregroundStyle(Theme.slate)
             .padding(.horizontal, 6).padding(.vertical, 2).background(Theme.slate.opacity(0.15), in: Capsule())
     }
 }
@@ -467,23 +640,61 @@ struct SettingsView: View {
     let onSample: () -> Void
     let onResetAll: () -> Void
     let onHelp: () -> Void
+    let onClose: () -> Void
     @Binding var courses: [String: CourseSetting]
     let courseNames: [String]
-    let outcomeCount: Int
     let onResetLearning: () -> Void
     let plans: [Plan]
     @Binding var bufferDays: Double   // the default safety margin; a course can override it
+    let reminders: UNAuthorizationStatus?
+    let onReminders: () async -> Void
+    let onConnect: (String) async -> String?
+    @Environment(\.openURL) private var openURL
     @EnvironmentObject private var pro: Pro
     @State private var links = Feed.links()
     @State private var newLink = ""
-    @State private var startLink = ""
     @State private var confirmReset = false
-    @State private var paywallReason: String?
+    @State private var paywallPerk: Perk?
+    @State private var path: [Page] = []
+    @ScaledMetric(relativeTo: .callout) private var iconWidth = 24.0
+
+    enum Page: String, CaseIterable {
+        case start = "Get started", hours = "Study hours", calendar = "Calendar and reminders", individual = "Course settings"
+        case learning = "Learning", about = "About", debug = "Debug"
+
+        var icon: String {
+            switch self {
+            case .start: "link"
+            case .hours: "clock"
+            case .calendar: "calendar"
+            case .individual: "slider.horizontal.3"
+            case .learning: "chart.line.uptrend.xyaxis"
+            case .about: "info"
+            case .debug: "hammer"
+            }
+        }
+    }
+
+    private var pages: [Page] {
+        Page.allCases.filter {
+            switch $0 {
+            case .start: return links.isEmpty
+            case .individual, .learning: return pro.isPro
+            case .debug:
+                #if DEBUG
+                return true
+                #else
+                return false
+                #endif
+            default: return true
+            }
+        }
+    }
 
     /// A Pro toggle: turning it on without Pro opens the paywall instead.
-    private func gated(_ b: Binding<Bool>, _ reason: String) -> Binding<Bool> {
+    private func gated(_ b: Binding<Bool>, _ perk: Perk) -> Binding<Bool> {
         Binding(get: { b.wrappedValue && pro.isPro },
-                set: { on in if on && !pro.isPro { paywallReason = reason } else { b.wrappedValue = on } })
+                set: { on in if on && !pro.isPro { paywallPerk = perk } else { b.wrappedValue = on } })
     }
 
     /// A time-of-day picker (hours and minutes, in the phone's 12 or 24 hour format) backed by hours since midnight.
@@ -503,7 +714,7 @@ struct SettingsView: View {
 
     private func timeRow(_ label: String, _ h: Binding<Double>, isEnd: Bool) -> some View {
         HStack {
-            Text(label).font(.system(size: 16)).foregroundStyle(Theme.ink)
+            Text(label).font(.callout).foregroundStyle(Theme.ink)
             Spacer()
             DatePicker(label, selection: timeBinding(h, isEnd: isEnd), displayedComponents: .hourAndMinute).labelsHidden()
         }
@@ -514,7 +725,7 @@ struct SettingsView: View {
     private func addLink(_ raw: String) -> Bool {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty else { return false }
-        if links.count >= Feed.freeLimit && !pro.isPro { paywallReason = "Combine several schools or accounts."; return false }
+        if links.count >= Feed.freeLimit && !pro.isPro { paywallPerk = .feeds; return false }
         links.append(t)
         let status = Feed.setLinks(links)
         if status == errSecSuccess { Task { await onFeedChange() }; return true }
@@ -526,92 +737,99 @@ struct SettingsView: View {
         Toggle(isOn: b) {
             HStack(spacing: 8) { Text(title); if !pro.isPro { ProTag() } }
         }
-        .font(.system(size: 16)).tint(Theme.slate).padding(.horizontal, 16).padding(.vertical, 10)
+        .font(.callout).tint(Theme.slate).padding(.horizontal, 16).padding(.vertical, 10)
     }
 
     var body: some View {
-        SheetScaffold(title: "Settings", onInfo: onHelp, showsDone: false) {
-            if links.isEmpty {
-            SheetSection(title: "Get started", footer: feedStatus.isEmpty ? nil : feedStatus) {
-                HStack(spacing: 8) {
-                    TextField("Paste Canvas calendar feed link", text: $startLink)
-                        .autocorrectionDisabled()
-                        #if os(iOS)
-                        .textContentType(.URL).keyboardType(.URL).textInputAutocapitalization(.never)
-                        #endif
-                        .font(.system(size: 16))
-                        .submitLabel(.go)
-                        .onSubmit { if addLink(startLink) { startLink = "" } }
-                    let empty = startLink.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                    Button { if addLink(startLink) { startLink = "" } } label: {
-                        Image(systemName: "arrow.right.circle.fill").font(.system(size: 24))
-                            .foregroundStyle(empty ? Theme.muted : Theme.slate)
+        NavigationStack(path: $path) {
+            SheetScaffold(title: "Settings", onBack: onClose, onInfo: onHelp, showsDone: false) {
+                SheetSection {
+                    ForEach(pages, id: \.self) { page in
+                        if page != pages.first { RowDivider() }
+                        NavigationLink(value: page) {
+                            HStack(spacing: 12) {
+                                Image(systemName: page.icon).foregroundStyle(Theme.slate).frame(width: iconWidth).accessibilityHidden(true)
+                                Text(page.rawValue).foregroundStyle(Theme.ink).multilineTextAlignment(.leading)
+                                Spacer(minLength: 0)
+                                Image(systemName: "chevron.right").font(.system(.footnote, weight: .semibold)).foregroundStyle(Theme.muted).accessibilityHidden(true)
+                            }
+                            .font(.callout).padding(16).contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain).disabled(empty).accessibilityLabel("Save link")
                 }
-                .padding(16)
+            }
+            .simultaneousGesture(DragGesture(minimumDistance: 30).onEnded {
+                if $0.translation.width > 80, abs($0.translation.height) < 60 { onClose() }
+            })
+            .navigationTitle("Settings")   // names the back button
+            #if os(iOS)
+            .toolbar(.hidden, for: .navigationBar)
+            #endif
+            .navigationDestination(for: Page.self) { page in
+                SheetScaffold(title: page.rawValue, showsDone: false) { content(page) }
+                    #if os(iOS)
+                    .navigationBarTitleDisplayMode(.inline)
+                    #endif
+            }
+        }
+        .confirmationDialog("Reset all data?", isPresented: $confirmReset, titleVisibility: .visible) {
+            Button("Reset", role: .destructive, action: onResetAll)
+        } message: {
+            Text("This clears your imported calendar, saved links, settings and widget data, like a fresh install.")
+        }
+        .sheet(item: $paywallPerk) { PaywallView(plans: plans, lead: $0).environmentObject(pro) }
+    }
+
+    @ViewBuilder private func content(_ page: Page) -> some View {
+        switch page {
+        case .start:
+            SheetSection(footer: feedStatus.isEmpty ? nil : feedStatus) {
+                LinkField { link in
+                    let problem = await onConnect(link)
+                    links = Feed.links()
+                    if problem == nil { path = [] }
+                    return problem
+                }
                 RowDivider()
                 ActionRow(title: "Import a .ics file", action: onImport)
             }
-            }
-            #if DEBUG
-            SheetSection(title: "Debug") {
-                ActionRow(title: "Try sample data", action: onSample)
-                RowDivider()
-                ActionRow(title: "Reset all data (new user)", color: Theme.warn) { confirmReset = true }
-                if pro.isPro {
-                    RowDivider()
-                    ActionRow(title: "Debug: switch Pro off", color: Theme.warn) { pro.debugToggle() }
-                }
-            }
-            #endif
-            SheetSection(title: "Work window", footer: "Sessions only get scheduled between these times.") {
+        case .hours:
+            SheetSection {
                 timeRow("Start", $dayStart, isEnd: false)
                 RowDivider()
                 timeRow("End", $dayEnd, isEnd: true)
-            }
-            SheetSection(title: "Pacing", footer: "Work is planned to finish this many days before it's due, so a long estimate or a sick day doesn't put you behind.") {
-                StepRow(label: "Max per day, each task", value: "\(Int(maxPerDay)) h",
+                RowDivider()
+                StepRow(label: "Most hours per task, per day", value: "\(Int(maxPerDay)) h",
                         minus: { maxPerDay = max(1, maxPerDay - 1) }, plus: { maxPerDay = min(12, maxPerDay + 1) })
                 RowDivider()
-                StepRow(label: "Safety margin", value: bufferDays == 0 ? "None" : "\(Int(bufferDays)) day\(bufferDays == 1 ? "" : "s")",
+                StepRow(label: "Finish early by", value: bufferDays == 0 ? "None" : "\(Int(bufferDays)) day\(bufferDays == 1 ? "" : "s")",
                         minus: { bufferDays = max(0, bufferDays - 1) }, plus: { bufferDays = min(14, bufferDays + 1) })
             }
-            SheetSection(title: "Calendar", footer: calendarFooter) {
-                toggleRow("Avoid my calendar events", gated($avoidCalendar, "Plan around work, clubs and appointments, not just classes."))
+        case .calendar:
+            SheetSection(footer: calendarFooter) {
+                if reminders == .denied, let url = CalendarSync.settingsURL {
+                    ActionRow(title: "Turn on reminders in iPhone Settings") { openURL(url) }
+                } else if reminders == .notDetermined {
+                    ActionRow(title: "Turn on reminders") { Task { await onReminders() } }
+                } else {
+                    HStack { Text("Reminders").foregroundStyle(Theme.ink); Spacer(); Text("On").foregroundStyle(Theme.muted) }.font(.callout).padding(16)
+                }
                 RowDivider()
-                toggleRow("Add study blocks to calendar", gated($autoSync, "Put your study blocks in Apple Calendar."))
+                toggleRow("Avoid my calendar events", gated($avoidCalendar, .around))
+                RowDivider()
+                toggleRow("Add study blocks to calendar", gated($autoSync, .blocks))
                 RowDivider()
                 ActionRow(title: "Sync now") {
-                    if pro.isPro { Task { syncStatus = await CalendarSync.run(plans) } } else { paywallReason = "Put your study blocks in Apple Calendar." }
+                    if pro.isPro { Task { syncStatus = await CalendarSync.run(plans) } } else { paywallPerk = .blocks }
                 }
             }
-            if pro.isPro {
-                SheetSection(title: "Courses", footer: courseNames.isEmpty ? "Courses appear after you import a feed." : "Give a class more time or a bigger margin. Edits to a single assignment still win.") {
-                    ForEach(Array(courseNames.enumerated()), id: \.element) { i, c in
-                        if i > 0 { RowDivider() }
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text(c).font(.system(size: 13, weight: .semibold)).foregroundStyle(Theme.muted).padding(.horizontal, 16).padding(.top, 12)
-                            StepRow(label: "Estimates", value: "×\((courses[c]?.hoursScale ?? 1).formatted())",
-                                    minus: { courses[c, default: CourseSetting()].hoursScale = max(0.5, (courses[c]?.hoursScale ?? 1) - 0.25) },
-                                    plus: { courses[c, default: CourseSetting()].hoursScale = min(3, (courses[c]?.hoursScale ?? 1) + 0.25) })
-                            StepRow(label: "Safety margin", value: courses[c]?.bufferDays.map { "\(Int($0)) d" } ?? "Default",
-                                    minus: { courses[c, default: CourseSetting()].bufferDays = max(0, (courses[c]?.bufferDays ?? bufferDays) - 1) },
-                                    plus: { courses[c, default: CourseSetting()].bufferDays = min(14, (courses[c]?.bufferDays ?? bufferDays) + 1) })
-                        }
-                    }
-                }
-                SheetSection(title: "Learning", footer: outcomeCount < 2 ? "When you finish a task, it asks how long it took. After a few, estimates start matching your pace."
-                             : "Estimates are based on the \(outcomeCount) tasks you've finished.") {
-                    ActionRow(title: "Reset what it learned", color: Theme.warn, action: onResetLearning)
-                }
-            }
-            SheetSection(title: "Calendar feeds",
-                         footer: feedStatus.isEmpty ? "In Canvas, open Calendar and choose Calendar Feed. Treat each link like a password. They're kept in the Keychain. The feed refreshes every time you open the app. Not affiliated with or endorsed by Instructure or Canvas." : feedStatus) {
+            SheetSection(title: "Calendar feeds", 
+                         footer: (feedStatus.isEmpty ? "" : feedStatus + "\n") + "Keep this link private. Not affiliated with Canvas or Instructure.") {
                 ForEach(Array(links.enumerated()), id: \.offset) { i, l in
                     HStack {
                         Image(systemName: "link").foregroundStyle(Theme.slate)
-                        Text(Feed.label(l)).font(.system(size: 16)).foregroundStyle(Theme.ink)
+                        Text(Feed.label(l)).font(.callout).foregroundStyle(Theme.ink)
                         Spacer()
                         Button { links.remove(at: i); Feed.setLinks(links); Task { await onFeedChange() } } label: {
                             Image(systemName: "xmark.circle").foregroundStyle(Theme.warn)
@@ -625,33 +843,56 @@ struct SettingsView: View {
                     #if os(iOS)
                     .textContentType(.URL).keyboardType(.URL).textInputAutocapitalization(.never)
                     #endif
-                    .font(.system(size: 16)).padding(16)
+                    .font(.callout).padding(16)
                 RowDivider()
                 ActionRow(title: links.isEmpty ? "Save and refresh" : "Add feed") {
                     if addLink(newLink) { newLink = "" }
                 }
             }
-            SheetSection(title: "About") {
+        case .individual:
+            SheetSection(footer: courseNames.isEmpty ? "Courses appear after you import a feed." : nil) {
+                    ForEach(Array(courseNames.enumerated()), id: \.element) { i, c in
+                        if i > 0 { RowDivider() }
+                        VStack(alignment: .leading, spacing: 0) {
+                            Text(c).font(.system(.footnote, weight: .semibold)).foregroundStyle(Theme.muted).padding(.horizontal, 16).padding(.top, 12)
+                            StepRow(label: "Estimates", value: "×\((courses[c]?.hoursScale ?? 1).formatted())",
+                                    minus: { courses[c, default: CourseSetting()].hoursScale = max(0.5, (courses[c]?.hoursScale ?? 1) - 0.25) },
+                                    plus: { courses[c, default: CourseSetting()].hoursScale = min(3, (courses[c]?.hoursScale ?? 1) + 0.25) })
+                            StepRow(label: "Finish early by", value: courses[c]?.bufferDays.map { "\(Int($0)) d" } ?? "Default",
+                                    minus: { courses[c, default: CourseSetting()].bufferDays = max(0, (courses[c]?.bufferDays ?? bufferDays) - 1) },
+                                    plus: { courses[c, default: CourseSetting()].bufferDays = min(14, (courses[c]?.bufferDays ?? bufferDays) + 1) })
+                        }
+                    }
+                }
+        case .learning:
+            SheetSection {
+                    ActionRow(title: "Clear memory", color: Theme.warn, action: onResetLearning)
+                }
+        case .about:
+            SheetSection {
                 LinkRow(title: "Privacy policy", url: "https://cadentate.github.io/College-Assignment-Tracker/privacy-policy")
                 RowDivider()
                 LinkRow(title: "Support", url: "https://cadentate.github.io/College-Assignment-Tracker/support")
             }
-        }
-        .presentationDetents([.medium, .large])
-        .confirmationDialog("Reset all data?", isPresented: $confirmReset, titleVisibility: .visible) {
-            Button("Reset", role: .destructive, action: onResetAll)
-        } message: {
-            Text("This clears your imported calendar, saved links, settings and widget data, like a fresh install.")
-        }
-        .sheet(isPresented: Binding(get: { paywallReason != nil }, set: { if !$0 { paywallReason = nil } })) {
-            PaywallView(plans: plans, reason: paywallReason?.isEmpty == false ? paywallReason : nil).environmentObject(pro)
+        case .debug:
+            #if DEBUG
+            SheetSection {
+                ActionRow(title: "Try sample data", action: onSample)
+                RowDivider()
+                ActionRow(title: "Reset all data (new user)", color: Theme.warn) { confirmReset = true }
+                if pro.isPro {
+                    RowDivider()
+                    ActionRow(title: "Debug: switch Pro off", color: Theme.warn) { pro.debugToggle() }
+                }
+            }
+            #endif
         }
     }
 
     private var calendarFooter: String {
         let notes = [calendarStatus, syncStatus].filter { !$0.isEmpty }
         return notes.isEmpty
-            ? "Plans work around the events in your calendars. Study blocks go in their own calendar, which gets replaced on every sync. Your other calendars aren't touched."
+            ? "Study blocks go in their own calendar."
             : notes.joined(separator: " ")
     }
 
@@ -672,7 +913,7 @@ struct FinishView: View {
 
     var body: some View {
         SheetScaffold(title: "Nice work", subtitle: plan.assignment.title) {
-            SheetSection(title: "How long did it take?", footer: "This helps the estimates match how you actually work. You can skip it.") {
+            SheetSection(title: "How long did it take?") {
                 StepRow(label: plan.kind == .study ? "Time studying" : "Time working", value: "\(actual.formatted()) h",
                         minus: { actual = max(0.5, actual - 0.5) }, plus: { actual = min(60, actual + 0.5) })
                 RowDivider()
@@ -696,21 +937,21 @@ struct EditView: View {
 
     var body: some View {
         SheetScaffold(title: plan.assignment.title, subtitle: plan.assignment.course) {
-            SheetSection(title: "Type", footer: kind == .study
-                         ? "Quiz or exam: the hours are for studying. Study gets scheduled first when it competes with assignments for the same time."
-                         : "Assignment: the hours are the work itself.") {
+            SheetSection(title: "Type") {
                 Picker("Type", selection: Binding(get: { kind }, set: { overrides[plan.id, default: Override()].kind = $0 })) {
                     Text("Assignment").tag(TaskKind.complete)
                     Text("Study").tag(TaskKind.study)
                 }
                 .pickerStyle(.segmented).padding(10)
             }
-            SheetSection(title: "Plan", footer: "Safety margin is the gap you leave between finishing and the due date, in case the work runs long or something goes wrong. Changes here only affect this assignment.") {
+            SheetSection(title: "Plan") {
+                MarginPicture(days: buffer).padding(16)
+                RowDivider()
                 StepRow(label: kind == .study ? "Study time" : "Work needed", value: "\(hours.formatted()) h",
                         minus: { overrides[plan.id, default: Override()].hours = max(0.5, hours - 0.5) },
                         plus: { overrides[plan.id, default: Override()].hours = min(60, hours + 0.5) })
                 RowDivider()
-                StepRow(label: "Safety margin", value: "\(Int(buffer)) day\(buffer == 1 ? "" : "s")",
+                StepRow(label: "Finish early by", value: "\(Int(buffer)) day\(buffer == 1 ? "" : "s")",
                         minus: { overrides[plan.id, default: Override()].bufferDays = max(0, buffer - 1) },
                         plus: { overrides[plan.id, default: Override()].bufferDays = min(14, buffer + 1) })
             }
@@ -724,32 +965,11 @@ struct EditView: View {
     }
 }
 
-struct KindBadge: View {
-    let kind: TaskKind
-    let tint: Color
-    var body: some View {
-        HStack(spacing: 4) {
-            Image(systemName: kind == .study ? "book" : "checkmark.square").font(.system(size: 10, weight: .semibold))
-            Text(kind.badge).font(.system(size: 11, weight: .semibold)).lineLimit(1)
-        }
-        .fixedSize()
-            .foregroundStyle(tint).padding(.horizontal, 7).padding(.vertical, 2)
-            .background(tint.opacity(0.14), in: Capsule())
-    }
-}
-
-struct Chip: View {
-    let text: String
-    var body: some View {
-        Text(text).font(.system(size: 12)).foregroundStyle(Theme.ink)
-            .padding(.horizontal, 12).padding(.vertical, 6).background(Theme.chip, in: Capsule())
-    }
-}
-
 /// Planned hours for the next 7 days; terracotta marks days with work that won't fully fit.
 struct WeekChart: View {
     let load: [DayLoad]
     @Binding var selected: Date?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private func isSelected(_ d: Date) -> Bool { selected.map { Calendar.current.isDate($0, inSameDayAs: d) } ?? false }
     private var maxHours: Double { max(load.map(\.hours).max() ?? 1, 4) }
     private var total: Double { load.reduce(0) { $0 + $1.hours } }
@@ -763,7 +983,7 @@ struct WeekChart: View {
                 Spacer()
                 Text("\(num(total)) h this week" + (doneTotal > 0 ? " · \(num(doneTotal)) h done" : "")).foregroundStyle(Theme.ink)
             }
-            .font(.system(size: 12))
+            .font(.footnote).fixedSize(horizontal: false, vertical: true)
             HStack(alignment: .bottom, spacing: 8) {
                 ForEach(load) { d in
                     Button { selected = isSelected(d.day) ? nil : d.day } label: {
@@ -772,12 +992,13 @@ struct WeekChart: View {
                         let doneShare = d.hours > 0 ? d.doneHours / d.hours : 0
                         VStack(spacing: 0) {
                             Rectangle().fill(d.short ? Theme.warn : Theme.slate.opacity(d.hours > 0 ? 1 : 0.25))
-                            if doneShare > 0 { Rectangle().fill(Theme.done).frame(height: barHeight * doneShare) }   // finished work, same bar
+                            Rectangle().fill(Theme.done).frame(height: barHeight * doneShare)   // finished work, same bar
                         }
                         .frame(height: barHeight).clipShape(RoundedRectangle(cornerRadius: 4))
+                        .frame(height: 78, alignment: .bottom)
                         .opacity(selected == nil || isSelected(d.day) ? 1 : 0.35)
                         Text(d.day.formatted(.dateTime.weekday(.narrow)))
-                            .font(.system(size: 11, weight: Calendar.current.isDateInToday(d.day) ? .bold : .regular))
+                            .font(.system(.caption, weight: Calendar.current.isDateInToday(d.day) ? .bold : .regular))
                             .foregroundStyle(Calendar.current.isDateInToday(d.day) || isSelected(d.day) ? Theme.ink : Theme.muted)
                             .padding(.horizontal, 6).padding(.vertical, 1)
                             .background(isSelected(d.day) ? Theme.paper : .clear, in: Capsule())
@@ -788,7 +1009,8 @@ struct WeekChart: View {
                     .accessibilityLabel("\(d.day.formatted(.dateTime.weekday(.wide))), \(d.hours.formatted(.number.precision(.fractionLength(0...1)))) hours planned" + (d.doneHours > 0 ? ", \(num(d.doneHours)) done" : ""))
                 }
             }
-            .frame(height: 96, alignment: .bottom)
+            .animation(reduceMotion ? nil : .snappy(duration: 0.3), value: load.map { [$0.hours, $0.doneHours] })
+            .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: selected)
         }
         .padding(14).background(Theme.chip, in: RoundedRectangle(cornerRadius: 18))
     }
@@ -810,21 +1032,21 @@ struct DayInfo: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text(cal.isDateInToday(day) ? "Today" : day.formatted(.dateTime.weekday(.wide).month().day()))
-                        .font(.system(size: 17, weight: .semibold)).tracking(-0.3).foregroundStyle(Theme.ink)
+                        .font(.system(.body, weight: .semibold)).tracking(-0.3).foregroundStyle(Theme.ink)
                     Spacer()
-                    if canClear { Button("Show all", action: onClear).font(.system(size: 12)).foregroundStyle(Theme.slate) }
+                    if canClear { Button("Show all", action: onClear).font(.footnote).foregroundStyle(Theme.slate) }
                 }
                 let doneHours = items.filter { done.contains($0.plan.id) }.reduce(0) { $0 + $1.session.duration } / 3600
                 Text(items.isEmpty ? "Nothing planned. A free day." : "\(hours.formatted(.number.precision(.fractionLength(0...1)))) h across \(items.count) session\(items.count == 1 ? "" : "s")" + (doneHours > 0 ? " · \(doneHours.formatted(.number.precision(.fractionLength(0...1)))) h done" : ""))
-                    .font(.system(size: 12)).foregroundStyle(Theme.muted)
+                    .font(.footnote).foregroundStyle(Theme.muted)
                 ForEach(Array(items.enumerated()), id: \.offset) { _, it in
                     let finished = done.contains(it.plan.id)
                     HStack(spacing: 8) {
-                        if finished { Image(systemName: "checkmark.circle.fill").font(.system(size: 9)).foregroundStyle(Theme.done) }
+                        if finished { Image(systemName: "checkmark.circle.fill").font(.caption2).foregroundStyle(Theme.done) }
                         else { Circle().fill(Theme.accent(for: it.plan.assignment.course)).frame(width: 7, height: 7) }
                         Text("\(it.session.start.formatted(.dateTime.hour().minute())) – \(it.session.end.formatted(.dateTime.hour().minute()))")
-                            .font(.system(size: 12)).monospacedDigit().foregroundStyle(Theme.muted)
-                        Text(it.plan.assignment.title).font(.system(size: 14)).foregroundStyle(finished ? Theme.muted : Theme.ink)
+                            .font(.footnote).monospacedDigit().foregroundStyle(Theme.muted)
+                        Text(it.plan.assignment.title).font(.subheadline).foregroundStyle(finished ? Theme.muted : Theme.ink)
                             .strikethrough(finished).lineLimit(1)
                     }
                 }
@@ -833,7 +1055,7 @@ struct DayInfo: View {
             .padding(14).overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(Theme.hairline, lineWidth: 0.5))
         } else {
             Text("Tap a day to see your daily tasks")
-                .font(.system(size: 12)).foregroundStyle(Theme.muted)
+                .font(.footnote).foregroundStyle(Theme.muted)
         }
     }
 }
@@ -841,7 +1063,10 @@ struct DayInfo: View {
 struct PlanRow: View {
     let plan: Plan
     let edited: Bool
+    var done = false
     let onDone: () -> Void
+    @Environment(\.dynamicTypeSize) private var typeSize
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var short: Bool { plan.shortfall > 0 }
     private var tint: Color { short ? Theme.warn : Theme.accent(for: plan.assignment.course) }
     private var cal: Calendar { .current }
@@ -855,58 +1080,58 @@ struct PlanRow: View {
         let days = cal.dateComponents([.day], from: cal.startOfDay(for: .now), to: due).day ?? 99
         return days < 7 ? "due " + due.formatted(.dateTime.weekday(.abbreviated)) : "due " + due.formatted(.dateTime.month(.abbreviated).day())
     }
-    private var startLabel: String {
-        guard let s = plan.start else { return "No time" }
-        return cal.isDateInToday(s) ? s.formatted(.dateTime.hour().minute()) : s.formatted(.dateTime.weekday(.abbreviated).hour().minute())
-    }
     private var progress: Double { plan.hours > 0 ? max(0, min(1, (plan.hours - plan.shortfall) / plan.hours)) : 1 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .top, spacing: 12) {
                 Button(action: onDone) {
-                    Circle().strokeBorder(tint, lineWidth: 1.5).frame(width: 22, height: 22).padding(6).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain).padding(-6).accessibilityLabel("Mark done")
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(plan.assignment.title).font(.system(size: 17, weight: .semibold)).tracking(-0.3).foregroundStyle(Theme.ink)
-                    HStack(spacing: 6) {
-                        KindBadge(kind: plan.kind, tint: tint)
-                        if let c = plan.assignment.course { Text(c).font(.system(size: 12)).foregroundStyle(Theme.muted) }
+                    ZStack {
+                        Circle().strokeBorder(done ? Theme.done : tint, lineWidth: 1.5)
+                        Circle().fill(Theme.done).scaleEffect(done ? 1 : 0.5).opacity(done ? 1 : 0)
+                        Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(Theme.paper).opacity(done ? 1 : 0)
                     }
+                    .frame(width: 22, height: 22).padding(6).contentShape(Rectangle())
                 }
-                Spacer(minLength: 8)
-                Text(dueLabel).font(.system(size: 12)).foregroundStyle(short ? Theme.warn : Theme.muted)
+                .buttonStyle(PressStyle()).padding(-6).accessibilityLabel("Mark done")
+                VStack(alignment: .leading, spacing: 2) {
+                    let line = typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 2)) : AnyLayout(HStackLayout(alignment: .firstTextBaseline, spacing: 8))
+                    line {
+                        Text(plan.assignment.title).font(.system(.body, weight: .semibold)).tracking(-0.3).foregroundStyle(Theme.ink)
+                        if !typeSize.isAccessibilitySize { Spacer(minLength: 0) }
+                        Text(dueLabel).font(.footnote).foregroundStyle(short ? Theme.warn : Theme.muted).multilineTextAlignment(.trailing).layoutPriority(1)
+                    }
+                    if let c = plan.assignment.course { Text(c).font(.footnote).foregroundStyle(Theme.muted) }
+                }
             }
             VStack(alignment: .leading, spacing: 6) {
-                Capsule().fill(Theme.hairline).frame(height: 5)
-                    .overlay(alignment: .leading) { GeometryReader { g in Capsule().fill(tint).frame(width: g.size.width * progress) } }
-                HStack {
-                    Text(short ? "\(num(plan.hours - plan.shortfall)) of \(num(plan.hours)) h fit · \(num(plan.shortfall)) h short"
-                               : "\(num(plan.hours)) h to \(plan.kind.verb)\(edited ? " ✎" : "")")
-                        .foregroundStyle(short ? Theme.warn : Theme.muted)
-                    Spacer()
-                    Text(startLabel).foregroundStyle(Theme.ink)
+                if short {      // only when it can't all fit, so a full bar is never mistaken for finished work
+                    Capsule().fill(Theme.hairline).frame(height: 5)
+                        .overlay(alignment: .leading) { GeometryReader { g in Capsule().fill(tint).frame(width: g.size.width * progress) } }
                 }
-                .font(.system(size: 12))
+                Text(short ? "\(num(plan.hours - plan.shortfall)) of \(num(plan.hours)) h fit · \(num(plan.shortfall)) h short"
+                           : "\(num(plan.hours)) h to \(plan.kind.verb)\(edited ? " ✎" : "")")
+                    .foregroundStyle(short ? Theme.warn : Theme.muted).font(.footnote)
             }
             .padding(.leading, 34)
             if plan.intoBuffer && !short {
-                Text("Cuts into your safety margin").font(.system(size: 12)).foregroundStyle(Theme.warn).padding(.leading, 34)
+                Text("Cuts into your spare days").font(.footnote).foregroundStyle(Theme.warn).padding(.leading, 34)
             }
             FlowLayout(spacing: 6) {
                 if plan.sessions.isEmpty {
-                    Text("ASAP").font(.system(size: 12, weight: .semibold)).foregroundStyle(tint)
+                    Text("ASAP").font(.system(.footnote, weight: .semibold)).foregroundStyle(tint)
                         .padding(.horizontal, 9).padding(.vertical, 3).background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
                 }
                 ForEach(plan.sessions, id: \.start) { s in
                     Text("\(s.start.formatted(.dateTime.weekday(.abbreviated).hour().minute())) – \(s.end.formatted(.dateTime.hour().minute()))")
-                        .font(.system(size: 12)).foregroundStyle(tint)
+                        .font(.footnote).foregroundStyle(tint)
                         .padding(.horizontal, 9).padding(.vertical, 3).background(tint.opacity(0.14), in: RoundedRectangle(cornerRadius: 6))
                 }
             }
             .padding(.leading, 34)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 16)
+        .animation(reduceMotion ? nil : .snappy(duration: 0.2), value: done)
     }
 }
